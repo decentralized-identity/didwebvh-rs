@@ -2,6 +2,22 @@
 
 ## Unreleased
 
+### Release 0.8.5 — accept the next affinidi TDK generation
+
+#### Changed
+
+- Dependency requirements widened to accept the next affinidi TDK release
+  alongside the current one: `affinidi-data-integrity` `>=0.8, <0.11`,
+  `affinidi-did-common` `>=0.4, <0.7`, `affinidi-secrets-resolver`
+  `>=0.5, <0.8`. The affinidi TDK is taking a coordinated breaking release that
+  removes deprecated API (data-integrity 0.10 drops the non-interoperable
+  `bbs_2023` module; `affinidi-crypto` 0.5 moves `KeyType`, so did-common 0.6
+  and secrets-resolver 0.7 follow), and its DID resolver uses this crate;
+  single-minor pins would build two copies of each crate there. Nothing this
+  crate uses is removed, so it builds against either generation. No source
+  change and no behaviour change; resolution against today's published versions
+  is unchanged.
+
 ### Release 0.8.4 — dependency refresh
 
 #### Changed
