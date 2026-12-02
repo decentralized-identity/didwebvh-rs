@@ -2,6 +2,28 @@
 
 ## Unreleased
 
+### Release 0.8.4 — dependency refresh
+
+#### Changed
+
+- Both lockfiles refreshed to the latest semver-compatible releases. Every
+  direct dependency was already on its newest major version. This also moves
+  the lock onto the current affinidi TDK generation that the 0.8.3 ranges
+  admit (`affinidi-data-integrity` 0.9.2, `affinidi-did-common` 0.5.0,
+  `affinidi-secrets-resolver` 0.6.0, `affinidi-crypto` 0.4.0). No manifest
+  requirement changes and no behaviour change.
+
+#### Security
+
+- RUSTSEC-2026-0592 (`url` stack overflow in `Url::origin()` on nested `blob:`
+  URLs): `url` 2.5.8 → 2.5.9.
+- RUSTSEC-2026-0620 (`curve25519-dalek` AVX-512 scalar multiplication bug):
+  the default build's copy moves 5.0.0 → 5.1.0, the patched release. The 4.1.3
+  copy reached only through the optional `ssi` feature has no patched 4.x
+  release; it is ignored in CI, with the reason recorded there, until `ssi`
+  moves to `ed25519-dalek` 3. 4.x selects the affected backend only when built
+  on nightly and run on an AVX-512 IFMA CPU.
+
 ### Release 0.8.3 — accept the next affinidi TDK generation
 
 #### Changed
