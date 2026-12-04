@@ -2,6 +2,20 @@
 
 ## Unreleased
 
+### Release 0.8.6 — require the current affinidi TDK generation
+
+#### Changed
+
+- Dependency floors raised to the affinidi TDK 0.53 generation:
+  `affinidi-data-integrity` `>=0.10, <0.11`, `affinidi-did-common`
+  `>=0.6, <0.7`, `affinidi-secrets-resolver` `>=0.7, <0.8`. The upper bounds
+  are unchanged. 0.8.5's wide ranges let a lock that already held the previous
+  generation keep it for this crate after the rest of the graph moved on, which
+  built two copies of each TDK crate and failed to compile
+  (`Secret: AffinidiSigner` and similar). A consumer that requires 0.8.6 now
+  pulls the current generation with it. Both lockfiles move to that generation.
+  No source change and no behaviour change.
+
 ### Release 0.8.5 — accept the next affinidi TDK generation
 
 #### Changed

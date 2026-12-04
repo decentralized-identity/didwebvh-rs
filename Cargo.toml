@@ -1,6 +1,6 @@
 [package]
 name = "didwebvh-rs"
-version = "0.8.5"
+version = "0.8.6"
 description = "Implementation of the did:webvh method in Rust"
 repository = "https://github.com/decentralized-identity/didwebvh-rs"
 edition = "2024"
@@ -52,9 +52,9 @@ experimental-pqc = [
 ]
 
 [dependencies]
-affinidi-data-integrity = { version = ">=0.8, <0.11" }
-affinidi-did-common = ">=0.4, <0.7"
-affinidi-secrets-resolver = ">=0.5, <0.8"
+affinidi-data-integrity = { version = ">=0.10, <0.11" }
+affinidi-did-common = ">=0.6, <0.7"
+affinidi-secrets-resolver = ">=0.7, <0.8"
 
 ahash = { version = "0.8", features = ["serde"] }
 arbitrary = { version = "1", features = ["derive"], optional = true }
