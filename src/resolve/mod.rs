@@ -312,20 +312,6 @@ impl DIDWebVHState {
         .await
     }
 
-    /// Like [`resolve_file()`](Self::resolve_file), but returns owned (cloned) values
-    /// so the caller does not borrow `self`.
-    pub async fn resolve_file_owned(
-        &mut self,
-        did: &str,
-        log_entries_path: &str,
-        witness_proofs_file: Option<&str>,
-    ) -> Result<(LogEntry, MetaData), DIDWebVHError> {
-        let (entry, metadata) = self
-            .resolve_file(did, log_entries_path, witness_proofs_file)
-            .await?;
-        Ok((entry.clone(), metadata))
-    }
-
     /// Parse raw JSONL log entry lines into a vec of [`LogEntryState`].
     ///
     /// Each line in `raw` must be a valid JSON-serialized log entry.
@@ -662,17 +648,6 @@ impl DIDWebVHState {
         }
         .instrument(_span)
         .await
-    }
-
-    /// Like [`resolve()`](Self::resolve), but returns owned (cloned) values
-    /// so the caller does not borrow `self`.
-    pub async fn resolve_owned(
-        &mut self,
-        did: &str,
-        options: ResolveOptions,
-    ) -> Result<(LogEntry, MetaData), DIDWebVHError> {
-        let (entry, metadata) = self.resolve(did, options).await?;
-        Ok((entry.clone(), metadata))
     }
 }
 

@@ -2,6 +2,19 @@
 
 ## Unreleased
 
+### Release 0.9.0 — remove unused owned-resolve wrappers
+
+Promoted to a minor release because public methods are removed.
+
+#### Breaking
+
+- Removed `DIDWebVHState::resolve_owned()` and
+  `DIDWebVHState::resolve_file_owned()`. Each only called `resolve()` /
+  `resolve_file()` and cloned the returned `LogEntry`; nothing in the affinidi
+  workspaces calls them. Call `resolve()` or `resolve_file()` and clone the
+  `LogEntry` yourself: `let (entry, meta) = state.resolve(did, options).await?;
+  let entry = entry.clone();`. No behaviour change.
+
 ### Release 0.8.6 — require the current affinidi TDK generation
 
 #### Changed
