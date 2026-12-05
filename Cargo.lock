@@ -1497,7 +1497,7 @@ dependencies = [
 
 [[package]]
 name = "didwebvh-rs"
-version = "0.8.6"
+version = "0.9.0"
 dependencies = [
  "affinidi-data-integrity",
  "affinidi-did-common",
