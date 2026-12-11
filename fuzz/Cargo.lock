@@ -27,9 +27,9 @@ dependencies = [
 
 [[package]]
 name = "affinidi-data-integrity"
-version = "0.10.0"
+version = "0.10.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "217426960f1dd0abca6918a3ba7a1052aa8f7d0623b21eca3cbba3845ffb25da"
+checksum = "68de5c67e6ff9f4979b089406dfbf544a6394789ce867c23e8bc445a964ccdb8"
 dependencies = [
  "affinidi-crypto",
  "affinidi-encoding",
@@ -80,11 +80,10 @@ dependencies = [
 
 [[package]]
 name = "affinidi-rdf-encoding"
-version = "0.1.11"
+version = "0.1.13"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "cbcc5467f19e97fbe37821ff9075041775553be5c47d214f3f93797e7603064e"
+checksum = "7849754462c5a588d30c9579505b6930c7f305ee431323861902d5cbda7d4cc4"
 dependencies = [
- "serde",
  "serde_json",
  "sha2",
  "thiserror",
@@ -474,7 +473,7 @@ dependencies = [
 
 [[package]]
 name = "didwebvh-rs"
-version = "0.9.0"
+version = "0.9.1"
 dependencies = [
  "affinidi-data-integrity",
  "affinidi-did-common",
