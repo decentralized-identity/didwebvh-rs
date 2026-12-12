@@ -5,7 +5,10 @@
 use super::LogEntry;
 use crate::{
     DIDWebVHError, Multibase, SCID_HOLDER,
-    log_entry::{LogEntryMethods, PublicKey, spec_1_0::LogEntry1_0, spec_1_0_pre::LogEntry1_0Pre},
+    log_entry::{
+        LogEntryMethods, log_entry_suite_for_key, resolve_proof_key, spec_1_0::LogEntry1_0,
+        spec_1_0_pre::LogEntry1_0Pre,
+    },
     parameters::Parameters,
 };
 use affinidi_data_integrity::VerifyOptions;
@@ -97,25 +100,46 @@ impl LogEntry {
         // proof that selects a different suite would otherwise feed those
         // bytes into a verifier they were not generated for.
         //
-        // The `experimental-pqc` feature widens the accepted set to include
-        // the JCS-canonicalized PQC variants from W3C `di-quantum-safe` v0.3
-        // (not yet in didwebvh 1.0 — opt-in build flag). RDFC variants are
-        // still rejected: didwebvh 1.0 mandates JCS canonicalization, and
-        // accepting an RDFC suite would re-introduce the algorithm-
-        // substitution risk this check exists to close.
+        // The `experimental-pqc` feature widens the accepted set to one
+        // JCS-canonicalized suite per post-quantum parameter set (see
+        // `log_entry_suite_for_key`; not yet in didwebvh 1.0 — opt-in build
+        // flag). RDFC variants are always rejected: didwebvh 1.0 mandates JCS
+        // canonicalization, and accepting an RDFC suite would re-introduce the
+        // algorithm-substitution risk this check exists to close.
         let cryptosuite_ok = match proof.cryptosuite {
             affinidi_data_integrity::crypto_suites::CryptoSuite::EddsaJcs2022 => true,
             #[cfg(feature = "experimental-pqc")]
             affinidi_data_integrity::crypto_suites::CryptoSuite::MlDsa44Jcs2024
+            | affinidi_data_integrity::crypto_suites::CryptoSuite::MlDsa65Jcs2024
+            | affinidi_data_integrity::crypto_suites::CryptoSuite::MlDsa87Jcs2024
             | affinidi_data_integrity::crypto_suites::CryptoSuite::SlhDsa128Jcs2024 => true,
             _ => false,
         };
         if !cryptosuite_ok {
             return Err(DIDWebVHError::ValidationError(format!(
-                "Invalid cryptosuite {:?}: log entry proofs must use eddsa-jcs-2022 \
-                 (or, with the `experimental-pqc` build feature, a JCS-canonicalized \
-                 PQC suite from W3C di-quantum-safe v0.3)",
+                "Invalid cryptosuite {}: log entry proofs must use eddsa-jcs-2022 \
+                 (or, with the `experimental-pqc` build feature, a JCS post-quantum \
+                 suite: mldsa44-jcs-2024 or mldsa65-jcs-2024 from the W3C \
+                 Quantum-Resistant Cryptosuites draft, mldsa87-jcs-2024 from the \
+                 Affinidi TDK, or slhdsa128-jcs-2024)",
                 proof.cryptosuite
+            )));
+        }
+
+        // The suite must be the one bound to the signing key's type: an
+        // ML-DSA-65 key only with mldsa65-jcs-2024, an ML-DSA-87 key only with
+        // mldsa87-jcs-2024, and so on. Each suite is allowed above, so without
+        // this a proof could pair one parameter set's key with another's suite.
+        let signing_key = resolve_proof_key(proof)?;
+        let bound_suite = log_entry_suite_for_key(signing_key.key_type);
+        if bound_suite != Some(proof.cryptosuite) {
+            return Err(DIDWebVHError::ValidationError(format!(
+                "Invalid cryptosuite {}: the signing key {} is {:?}, which a log entry \
+                 proof may sign only with {}",
+                proof.cryptosuite,
+                proof.verification_method,
+                signing_key.key_type,
+                bound_suite.map_or_else(|| "no cryptosuite".to_string(), |s| s.to_string()),
             )));
         }
 
@@ -194,7 +218,7 @@ impl LogEntry {
         proof
             .verify_with_public_key(
                 &verify_doc,
-                proof.get_public_key_bytes()?.as_slice(),
+                signing_key.public_key_bytes.as_slice(),
                 VerifyOptions::new(),
             )
             .map_err(|e| {

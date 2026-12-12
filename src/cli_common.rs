@@ -200,6 +200,26 @@ pub(crate) fn prompt_create_key(id: &str) -> Result<(Secret, KeyCapability), DID
         );
         println!(
             "\t{} {} {}",
+            style("ML-DSA-65 (experimental)").color256(141),
+            style("-").color256(69),
+            style(
+                "Post-quantum signing (FIPS 204), mldsa65-jcs-2024. Off-spec for \
+                 didwebvh 1.0 — interop testing only."
+            )
+            .color256(208)
+        );
+        println!(
+            "\t{} {} {}",
+            style("ML-DSA-87 (experimental)").color256(141),
+            style("-").color256(69),
+            style(
+                "Post-quantum signing (FIPS 204), mldsa87-jcs-2024 (Affinidi TDK \
+                 suite, not W3C). Off-spec for didwebvh 1.0 — interop testing only."
+            )
+            .color256(208)
+        );
+        println!(
+            "\t{} {} {}",
             style("SLH-DSA-SHA2-128s (experimental)").color256(141),
             style("-").color256(69),
             style(
@@ -224,6 +244,8 @@ pub(crate) fn prompt_create_key(id: &str) -> Result<(Secret, KeyCapability), DID
         #[cfg(feature = "experimental-pqc")]
         {
             v.push("ML-DSA-44".to_string());
+            v.push("ML-DSA-65".to_string());
+            v.push("ML-DSA-87".to_string());
             v.push("SLH-DSA-SHA2-128s".to_string());
         }
         v
@@ -258,6 +280,10 @@ pub(crate) fn prompt_create_key(id: &str) -> Result<(Secret, KeyCapability), DID
         let key_type = match items[selection].as_str() {
             #[cfg(feature = "experimental-pqc")]
             "ML-DSA-44" => KeyType::MlDsa44,
+            #[cfg(feature = "experimental-pqc")]
+            "ML-DSA-65" => KeyType::MlDsa65,
+            #[cfg(feature = "experimental-pqc")]
+            "ML-DSA-87" => KeyType::MlDsa87,
             #[cfg(feature = "experimental-pqc")]
             "SLH-DSA-SHA2-128s" => KeyType::SlhDsaSha2_128s,
             s => KeyType::try_from(s)

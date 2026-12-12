@@ -47,7 +47,7 @@ Add this to your `Cargo.toml`:
 
 ```toml
 [dependencies]
-didwebvh-rs = "0.9.0"
+didwebvh-rs = "0.9.1"
 ```
 
 Then:
@@ -153,14 +153,14 @@ observable there, and reqwest's wasm client follows redirects.
 | `rustls` | no | Use `rustls` TLS backend (implies `network`). |
 | `native-tls` | no | Use platform-native TLS backend (implies `network`). |
 | `cli` | no | Interactive CLI flows for DID creation and updates. Adds `dialoguer` and `console`. Not included in WASM builds. |
-| `experimental-pqc` | no | **Experimental, off-spec.** Unlocks PQC cryptosuites (ML-DSA-{44,65,87}, SLH-DSA-SHA2-128s). Enable only for interop testing with other PQC-aware implementations — didwebvh 1.0 does not yet standardise these suites. See README "Experimental PQC support" below. |
+| `experimental-pqc` | no | **Experimental, off-spec.** Unlocks PQC cryptosuites (`mldsa44-jcs-2024`, `mldsa65-jcs-2024`, `mldsa87-jcs-2024`, `slhdsa128-jcs-2024`). Enable only for interop testing with other PQC-aware implementations — didwebvh 1.0 does not yet standardise these suites. See README "Experimental PQC support" below. |
 | `arbitrary` | no | Implements [`arbitrary::Arbitrary`](https://crates.io/crates/arbitrary) on the public log-entry and parameters types for structure-aware fuzzing. No effect on default builds and no new always-on dependency. See README "Fuzzing" below. |
 
 To use the library without network support (e.g. for local file validation only):
 
 ```toml
 [dependencies]
-didwebvh-rs = { version = "0.9.0", default-features = false }
+didwebvh-rs = { version = "0.9.1", default-features = false }
 ```
 
 ## Convenience API
@@ -289,7 +289,7 @@ DID creation and management experience as the built-in wizard.
 
 ```toml
 [dependencies]
-didwebvh-rs = { version = "0.9.0", features = ["cli"] }
+didwebvh-rs = { version = "0.9.1", features = ["cli"] }
 ```
 
 ### Interactive DID Creation
@@ -570,14 +570,37 @@ to sign witness proofs outside of the full DID creation flow.
 ## Experimental PQC support
 
 The `experimental-pqc` Cargo feature unlocks post-quantum cryptosuites
-(ML-DSA-{44,65,87}, SLH-DSA-SHA2-128s) for DID log entries and witness
-proofs. These suites are **not yet part of the didwebvh 1.0 spec** —
-enable only for interop testing with other PQC-aware implementations.
+for DID log entries and witness proofs. These suites are **not yet part
+of the didwebvh 1.0 spec** — enable only for interop testing with other
+PQC-aware implementations.
 
 ```toml
 [dependencies]
-didwebvh-rs = { version = "0.9.0", features = ["experimental-pqc"] }
+didwebvh-rs = { version = "0.9.1", features = ["experimental-pqc"] }
 ```
+
+Each key type is accepted with exactly one suite, and a log-entry proof
+pairing a key with any other suite is refused (an ML-DSA-65 key signed
+under `mldsa87-jcs-2024`, say). Witness proofs are bound the same way.
+
+| Key type | Cryptosuite | Defined by |
+|---|---|---|
+| ML-DSA-44 | `mldsa44-jcs-2024` | [W3C Quantum-Resistant Cryptosuites](https://w3c.github.io/vc-di-quantum-resistant/) draft |
+| ML-DSA-65 | `mldsa65-jcs-2024` | [W3C Quantum-Resistant Cryptosuites](https://w3c.github.io/vc-di-quantum-resistant/) draft |
+| ML-DSA-87 | `mldsa87-jcs-2024` | the Affinidi TDK (`affinidi-data-integrity`); **not defined by W3C** |
+| SLH-DSA-SHA2-128s | `slhdsa128-jcs-2024` | W3C `di-quantum-safe` v0.3 |
+
+`mldsa87-jcs-2024` is not a W3C suite: the W3C Quantum-Resistant
+Cryptosuites draft defines ML-DSA-44 and ML-DSA-65 suites only. It is the
+Affinidi TDK's ML-DSA-87 suite (JCS canonicalization, SHA-512, base58btc
+`proofValue`), adopted across the Affinidi ecosystem; it follows the
+draft's naming pattern, but another implementation of the draft will not
+know it.
+
+RDFC suites (`mldsa44-rdfc-2024`, `mldsa65-rdfc-2024`,
+`slhdsa128-rdfc-2024`) stay refused even with the feature: didwebvh 1.0
+mandates JCS canonicalization. A build without the feature refuses every
+post-quantum suite.
 
 Key generation, signing, and verification flow through the same
 `generate_did_key` / `DataIntegrityProof::sign` / `proof.verify(...)` API
@@ -600,6 +623,10 @@ is on:
 ```bash
 # Create a DID with an ML-DSA-44 update key
 cargo run --features experimental-pqc --example create -- --key-type ml-dsa-44
+
+# ML-DSA-65 and ML-DSA-87 work the same way
+cargo run --features experimental-pqc --example create -- --key-type ml-dsa-65
+cargo run --features experimental-pqc --example create -- --key-type ml-dsa-87
 
 # Rotate keys across two ML-DSA-44 generations
 cargo run --features experimental-pqc --example rotate_keys -- --key-type ml-dsa-44

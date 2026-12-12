@@ -6,7 +6,7 @@
 //! `#[path = "common/suite.rs"] mod suite;`.
 //!
 //! Classical suites are always available. PQC suites (`ml-dsa-44`,
-//! `slh-dsa-128`) are gated on the `experimental-pqc` Cargo feature —
+//! `ml-dsa-65`, `ml-dsa-87`, `slh-dsa-128`) are gated on the `experimental-pqc` Cargo feature —
 //! the clap variant literally does not exist without the feature, so
 //! passing `--key-type ml-dsa-44` on a build without the feature fails
 //! at argument parsing with a clear "invalid value" rather than a
@@ -41,6 +41,19 @@ pub enum Suite {
     #[cfg(feature = "experimental-pqc")]
     #[value(name = "ml-dsa-44")]
     MlDsa44,
+    /// ML-DSA-65 (FIPS 204). Post-quantum signing with `mldsa65-jcs-2024`.
+    ///
+    /// Experimental — not yet in the didwebvh 1.0 spec. Interop-test only.
+    #[cfg(feature = "experimental-pqc")]
+    #[value(name = "ml-dsa-65")]
+    MlDsa65,
+    /// ML-DSA-87 (FIPS 204). Post-quantum signing with `mldsa87-jcs-2024`,
+    /// the Affinidi TDK suite (not defined by W3C).
+    ///
+    /// Experimental — not yet in the didwebvh 1.0 spec. Interop-test only.
+    #[cfg(feature = "experimental-pqc")]
+    #[value(name = "ml-dsa-87")]
+    MlDsa87,
     /// SLH-DSA-SHA2-128s (FIPS 205). Post-quantum signing, stateless hash-based.
     ///
     /// Experimental — not yet in the didwebvh 1.0 spec. Interop-test only.
@@ -60,6 +73,10 @@ impl Suite {
             Self::Secp256k1 => KeyType::Secp256k1,
             #[cfg(feature = "experimental-pqc")]
             Self::MlDsa44 => KeyType::MlDsa44,
+            #[cfg(feature = "experimental-pqc")]
+            Self::MlDsa65 => KeyType::MlDsa65,
+            #[cfg(feature = "experimental-pqc")]
+            Self::MlDsa87 => KeyType::MlDsa87,
             #[cfg(feature = "experimental-pqc")]
             Self::SlhDsa128 => KeyType::SlhDsaSha2_128s,
         }

@@ -7,7 +7,10 @@ use crate::{
     parameters::Parameters,
     witness::Witnesses,
 };
-use affinidi_data_integrity::{DataIntegrityProof, VerifyOptions};
+use affinidi_data_integrity::{
+    DataIntegrityProof, VerifyOptions, crypto_suites::CryptoSuite, did_vm::ResolvedKey,
+};
+use affinidi_secrets_resolver::secrets::KeyType;
 use base58::ToBase58;
 use chrono::{DateTime, FixedOffset};
 use serde::{Deserialize, Serialize};
@@ -70,9 +73,11 @@ pub trait PublicKey {
 /// Enforces the didwebvh 1.0 shape constraints on a witness proof before
 /// cryptographic verification: cryptosuite must be `eddsa-jcs-2022` (unless
 /// the caller widened the allowed set via [`WitnessVerifyOptions`]), and
-/// `proofPurpose` must be `assertionMethod`. Returns an error mentioning
-/// the exact violation — the spec is unambiguous here, so silent acceptance
-/// would hide real interop bugs.
+/// `proofPurpose` must be `assertionMethod`, and the cryptosuite must take
+/// the type of the did:key that signed (an ML-DSA-65 key only with an
+/// ML-DSA-65 suite, and so on). Returns an error mentioning the exact
+/// violation — the spec is unambiguous here, so silent acceptance would hide
+/// real interop bugs.
 ///
 /// [`WitnessVerifyOptions`]: crate::witness::WitnessVerifyOptions
 pub(crate) fn enforce_witness_proof_shape(
@@ -94,26 +99,77 @@ pub(crate) fn enforce_witness_proof_shape(
             proof.proof_purpose
         )));
     }
+    // Bind the suite to the witness key's type. The key bytes come from the
+    // did:key independently of the suite, so without this a proof could pair
+    // an ML-DSA-65 key with `mldsa87-jcs-2024` (or any other suite the caller
+    // allowed) and hand the bytes to a verifier they were not made for.
+    let key = resolve_proof_key(proof)?;
+    proof
+        .cryptosuite
+        .validate_key_type(key.key_type)
+        .map_err(|e| {
+            DIDWebVHError::WitnessProofError(format!(
+                "witness proof cryptosuite {} does not take the {:?} key of {}: {e}",
+                proof.cryptosuite, key.key_type, proof.verification_method
+            ))
+        })?;
     Ok(())
+}
+
+/// The one cryptosuite a log-entry proof may use with a key of `key_type`,
+/// or `None` when no suite is accepted for that key type.
+///
+/// didwebvh 1.0 mandates `eddsa-jcs-2022` (an Ed25519 key). The
+/// `experimental-pqc` feature adds one JCS suite per post-quantum parameter
+/// set, each bound to its own key type, so no key is accepted under another
+/// parameter set's suite:
+///
+/// | key type           | cryptosuite          | defined by |
+/// |--------------------|----------------------|------------|
+/// | ML-DSA-44          | `mldsa44-jcs-2024`   | W3C Quantum-Resistant Cryptosuites draft |
+/// | ML-DSA-65          | `mldsa65-jcs-2024`   | W3C Quantum-Resistant Cryptosuites draft |
+/// | ML-DSA-87          | `mldsa87-jcs-2024`   | the Affinidi TDK, **not** W3C |
+/// | SLH-DSA-SHA2-128s  | `slhdsa128-jcs-2024` | W3C `di-quantum-safe` v0.3 |
+///
+/// The W3C Quantum-Resistant Cryptosuites draft
+/// (<https://w3c.github.io/vc-di-quantum-resistant/>, the successor to
+/// `di-quantum-safe` v0.3) defines ML-DSA-44 and ML-DSA-65 suites only.
+/// `mldsa87-jcs-2024` is the Affinidi TDK's suite (ML-DSA-87 over JCS,
+/// SHA-512, base58btc `proofValue`), adopted by its ecosystem; it follows the
+/// draft's naming pattern but no W3C document defines it.
+///
+/// RDFC suites are never accepted: didwebvh 1.0 mandates JCS.
+pub(crate) fn log_entry_suite_for_key(key_type: KeyType) -> Option<CryptoSuite> {
+    match key_type {
+        KeyType::Ed25519 => Some(CryptoSuite::EddsaJcs2022),
+        #[cfg(feature = "experimental-pqc")]
+        KeyType::MlDsa44 => Some(CryptoSuite::MlDsa44Jcs2024),
+        #[cfg(feature = "experimental-pqc")]
+        KeyType::MlDsa65 => Some(CryptoSuite::MlDsa65Jcs2024),
+        #[cfg(feature = "experimental-pqc")]
+        KeyType::MlDsa87 => Some(CryptoSuite::MlDsa87Jcs2024),
+        #[cfg(feature = "experimental-pqc")]
+        KeyType::SlhDsaSha2_128s => Some(CryptoSuite::SlhDsa128Jcs2024),
+        _ => None,
+    }
+}
+
+/// Decodes a proof's did:key verificationMethod into its key type and bytes.
+pub(crate) fn resolve_proof_key(proof: &DataIntegrityProof) -> Result<ResolvedKey, DIDWebVHError> {
+    // Delegate to the upstream resolver: it knows every multicodec
+    // registered for public keys (Ed25519, secp256k1, P-256/384/521,
+    // and — with feature gates — the ML-DSA / SLH-DSA variants) and
+    // validates the decoded length.
+    affinidi_data_integrity::did_vm::resolve_did_key(&proof.verification_method).map_err(|e| {
+        DIDWebVHError::InvalidMethodIdentifier(format!(
+            "could not resolve did:key verificationMethod: {e}"
+        ))
+    })
 }
 
 impl PublicKey for DataIntegrityProof {
     fn get_public_key_bytes(&self) -> Result<Vec<u8>, DIDWebVHError> {
-        // Delegate to the upstream resolver: it knows every multicodec
-        // registered for public keys (Ed25519, secp256k1, P-256/384/521,
-        // and — with feature gates — the ML-DSA / SLH-DSA variants) and
-        // validates the decoded length. Centralising the logic upstream
-        // means new key types added in affinidi-data-integrity flow
-        // through here without a didwebvh-rs patch.
-        Ok(
-            affinidi_data_integrity::did_vm::resolve_did_key(&self.verification_method)
-                .map_err(|e| {
-                    DIDWebVHError::InvalidMethodIdentifier(format!(
-                        "could not resolve did:key verificationMethod: {e}"
-                    ))
-                })?
-                .public_key_bytes,
-        )
+        Ok(resolve_proof_key(self)?.public_key_bytes)
     }
 }
 

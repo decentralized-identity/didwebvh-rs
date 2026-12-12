@@ -2,6 +2,43 @@
 
 ## Unreleased
 
+### Release 0.9.1 — ML-DSA-65 and ML-DSA-87 log proofs under `experimental-pqc`
+
+#### Added
+
+- With the opt-in `experimental-pqc` feature, log-entry proofs may also use
+  `mldsa65-jcs-2024` and `mldsa87-jcs-2024`, alongside `mldsa44-jcs-2024`
+  and `slhdsa128-jcs-2024`.
+  - `mldsa65-jcs-2024` is defined by the W3C Quantum-Resistant Cryptosuites
+    draft (<https://w3c.github.io/vc-di-quantum-resistant/>), the successor to
+    `di-quantum-safe` v0.3, which the error message and docs used to cite.
+  - `mldsa87-jcs-2024` is **not defined by W3C**: the draft defines ML-DSA-44
+    and ML-DSA-65 suites only. It is the Affinidi TDK's suite (ML-DSA-87 over
+    JCS, SHA-512, base58btc `proofValue`), adopted by the Affinidi ecosystem.
+    It follows the draft's naming, but other implementations of the draft do
+    not know it.
+- The interactive CLI key-type menu and the examples' `--key-type` offer
+  ML-DSA-65 and ML-DSA-87 under the feature.
+
+#### Changed
+
+- **A proof's cryptosuite is bound to its key's type.** A log-entry proof is
+  accepted only under the one suite for its did:key's type: an Ed25519 key
+  with `eddsa-jcs-2022`, an ML-DSA-44 key with `mldsa44-jcs-2024`, an
+  ML-DSA-65 key with `mldsa65-jcs-2024`, an ML-DSA-87 key with
+  `mldsa87-jcs-2024`, and an SLH-DSA-SHA2-128s key with `slhdsa128-jcs-2024`.
+  Every other pairing is refused with a `ValidationError` before signature
+  verification. Witness proofs are bound the same way: their suite must take
+  the witness key's type, whatever `WitnessVerifyOptions` allows. Such
+  pairings already failed signature verification; they are now refused by
+  name, so no key reaches a verifier for another parameter set.
+- RDFC suites stay refused with the feature on, `mldsa65-rdfc-2024` included:
+  didwebvh 1.0 mandates JCS. A build without the feature still refuses every
+  post-quantum suite; CI now also runs clippy and the tests with default
+  features, which is where that is tested.
+- Requires `affinidi-data-integrity` 0.10.1 (`>=0.10.1, <0.11`), the release
+  that adds the ML-DSA-65 and ML-DSA-87 suites.
+
 ### Release 0.9.0 — remove unused owned-resolve wrappers
 
 Promoted to a minor release because public methods are removed.

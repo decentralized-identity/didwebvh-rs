@@ -32,6 +32,9 @@ jobs:
       # --tests + --examples covers the shipping code without tripping
       # the nightly-only did_benchmarks_nightly bench (uses #![feature(test)]).
       - run: cargo clippy --all-features --tests --examples -- -D warnings
+      # Default features too: `experimental-pqc` code is cfg-gated, and a
+      # build without it must stay warning-clean.
+      - run: cargo clippy --tests --examples -- -D warnings
 
   test:
     name: Test
@@ -42,6 +45,10 @@ jobs:
       - run: sudo apt-get update && sudo apt-get install -y libdbus-1-dev pkg-config
       - uses: Swatinem/rust-cache@v2
       - run: cargo test --all-features
+      # Default features: tests/pqc_refused_by_default.rs compiles only
+      # without `experimental-pqc`, and holds that such a build refuses
+      # every post-quantum cryptosuite.
+      - run: cargo test
 
   msrv:
     name: MSRV (1.95.0)

@@ -57,7 +57,10 @@ impl WitnessVerifyOptions {
     /// Enforce the structural constraints from didwebvh 1.0 §"The Witness
     /// Proofs File" on a witness [`affinidi_data_integrity::DataIntegrityProof`]: the cryptosuite
     /// must be accepted (either the spec default `eddsa-jcs-2022` or a
-    /// caller-opted-in extra) and `proofPurpose` must be `assertionMethod`.
+    /// caller-opted-in extra), it must take the type of the witness's did:key
+    /// (an ML-DSA-65 key only with an ML-DSA-65 suite, never with
+    /// `mldsa87-jcs-2024` or `mldsa44-jcs-2024`, even when both are allowed),
+    /// and `proofPurpose` must be `assertionMethod`.
     ///
     /// Cryptographic signature verification is intentionally NOT performed
     /// here — this is the cheap pre-check that runs before signature
