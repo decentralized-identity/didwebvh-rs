@@ -24,10 +24,7 @@ ignored = ["getrandom"]
 [features]
 default = ["network"]
 ssi = ["dep:ssi", "network"]
-# `tokio/net` backs the native DNS guard (`host_policy`), so it rides with the
-# network feature. Offline log verification (`default-features = false`) must
-# not pull `net`, which is unsupported on wasm32-wasip3.
-network = ["dep:reqwest", "tokio/net"]
+network = ["dep:reqwest", "dep:tokio"]
 rustls = ["network", "reqwest/rustls"]
 native-tls = ["network", "reqwest/native-tls"]
 cli = ["dep:dialoguer", "dep:console"]
@@ -72,7 +69,8 @@ serde_with = "3.20"
 sha2 = "0.11"
 ssi = { version = "0.16", features = ["secp384r1"], optional = true }
 thiserror = "2.0"
-tokio = { version = "1" }
+# Only the `network` code uses tokio at runtime.
+tokio = { version = "1", optional = true }
 tracing = { version = "0.1" }
 percent-encoding = "2.3"
 url = "2.5"
@@ -81,6 +79,15 @@ getrandom = { version = "0.4", features = ["wasm_js"] }
 # Optional dependencies for `cli` feature (interactive DID creation flow)
 console = { version = "0.16", optional = true }
 dialoguer = { version = "0.12", optional = true }
+
+# The native DNS guard (`host_policy::guarded_dns_resolver`) calls
+# `tokio::net::lookup_host`, so `network` needs tokio's `net`. It is set here,
+# not as `tokio/net` in the feature, because the feature would also turn `net`
+# on for wasm32-unknown-unknown, where it does not build. Optional, so that
+# offline log verification (`default-features = false`) does not pull `net`,
+# which wasm32-wasip3 does not support either.
+[target.'cfg(not(all(target_arch = "wasm32", target_os = "unknown")))'.dependencies]
+tokio = { version = "1", features = ["net"], optional = true }
 
 [dev-dependencies]
 anyhow = "1.0"

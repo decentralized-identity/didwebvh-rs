@@ -38,6 +38,9 @@
   features, which is where that is tested.
 - Requires `affinidi-data-integrity` 0.10.1 (`>=0.10.1, <0.11`), the release
   that adds the ML-DSA-65 and ML-DSA-87 suites.
+- `tokio` is now a dependency of the `network` feature only. Offline log
+  verification (`default-features = false`) no longer enables tokio's `net`
+  feature, which is unsupported on `wasm32-wasip3`.
 
 ### Release 0.9.0 — remove unused owned-resolve wrappers
 
