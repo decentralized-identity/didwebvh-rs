@@ -42,6 +42,12 @@
   verification (`default-features = false`) no longer enables tokio's `net`
   feature, which is unsupported on `wasm32-wasip3`.
 
+#### Fixed
+
+- The `network` feature builds for `wasm32-unknown-unknown` again. The browser
+  client reads response bodies as a stream, so `max_response_bytes` still stops
+  an oversized download early. CI now builds this target.
+
 ### Release 0.9.0 — remove unused owned-resolve wrappers
 
 Promoted to a minor release because public methods are removed.
