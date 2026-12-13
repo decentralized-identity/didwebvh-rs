@@ -319,6 +319,7 @@ impl LogEntry {
                 )));
             }
             key.require_canonical()?;
+            key_auth::require_canonical_proof_value(proof)?;
             if signing_keys.contains(&key.multikey) {
                 return Err(DIDWebVHError::ValidationError(
                     "a key must not sign more than one proof of a log entry".to_string(),

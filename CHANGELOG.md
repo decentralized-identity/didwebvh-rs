@@ -23,6 +23,16 @@
     `did:key:<mk>#<mk>`, as the draft writes, is accepted too.
     Witnesses may use the v1.1 suites. Duplicate `nextKeyHashes` values are
     refused (the v1.1 schema's `uniqueItems`).
+  - A v1.1 entry's `proof` may be a single proof object as well as an
+    array, as the draft's schema allows. It is always written as an array.
+  - v1.1 proofs, both log-entry and witness proofs, must write `proofValue`
+    in the encoding their suite specifies: base64url (`u`) for ML-DSA, and
+    base58btc (`z`) for `eddsa-jcs-2022`. v1.0 entries still verify in
+    either encoding.
+  - A v1.1 entry's witnesses are checked against the v1.1 key rules,
+    including witnesses carried over from v1.0. When a DID upgrades, the
+    v1.0 witnesses active before the upgrade witness it. If they use a key
+    type v1.1 doesn't permit, a v1.0 entry must replace them first.
   - Upgrading v1.0 → v1.1, with or without v1.0 pre-rotation. The SCID
     is kept, and downgrades are refused.
   - Writing: `DIDWebVHState::create_log_entry_with_signers`,
@@ -36,6 +46,13 @@
   - CLI: a version choice when creating, an *Upgrade to v1.1* operation,
     ML-DSA-44/65 key choices, and multi-key signing for v1.1 DIDs.
   - The spec's SCID examples are tested (`tests/v1_1.rs`).
+- `MetaData::updatable` and `Parameters::is_updatable()`. Resolution
+  metadata includes `"updatable": false` when no key can sign another entry
+  (v1.1 `nextKeyHashes: []`, or v1.0 `updateKeys: []` without pre-rotation)
+  or the DID is deactivated. The v1.1 draft says the metadata "indicates
+  that the DID can no longer be updated" but names no property. The field
+  is left out while the DID can still be updated, so existing output does
+  not change.
 - `generate_history --long-fragment` (v1.1 only) writes ML-DSA did:key
   verification methods in the long `#<key>` form, to measure what the `#vm`
   fragment saves.
@@ -45,6 +62,8 @@
 - `Parameters` has two new public, computed fields, `used_key_hashes` and
   `post_quantum_proof_seen`. A struct literal without `..Default::default()`
   no longer compiles.
+- `MetaData` has a new public field, `updatable`, and its `Default` sets it
+  to `true`.
 - `LogEntry` has a new variant, `Spec1_1`, and `cli_update::UpdateOperation`
   has `UpgradeToV1_1` (with the feature).
 - `create_log_entry` takes the version from `parameters.method`, or from

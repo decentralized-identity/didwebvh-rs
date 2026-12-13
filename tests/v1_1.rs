@@ -1264,3 +1264,264 @@ async fn vm_fragment_witness_proofs_count() {
         .assert_complete()
         .unwrap();
 }
+
+// ---------------------------------------------------------------------------
+// Follow-ups: proof shape, proofValue encoding, inherited witnesses
+// ---------------------------------------------------------------------------
+
+/// Rewrites line `n` of a JSON Lines log with `f`.
+fn edit_line(log: &str, n: usize, f: impl FnOnce(&mut Value)) -> String {
+    let mut lines: Vec<String> = log.lines().map(str::to_string).collect();
+    let mut v: Value = serde_json::from_str(&lines[n]).unwrap();
+    f(&mut v);
+    lines[n] = v.to_string();
+    lines.join("\n")
+}
+
+/// The draft's schema allows `proof` to be one proof object rather than an
+/// array. Such an entry resolves; a `proof` that is neither is refused.
+#[tokio::test]
+async fn single_object_proof_is_accepted() {
+    let base = base();
+    let (k1, k2, k3) = (
+        key(KeyType::Ed25519),
+        key(KeyType::Ed25519),
+        key(KeyType::Ed25519),
+    );
+    let mut state = genesis(base, &[&k1], &[&k2]).await;
+    append(
+        &mut state,
+        1,
+        base,
+        |p| p.next_key_hashes = hashes(&[&k3]),
+        &[&k2],
+    )
+    .await
+    .unwrap();
+    let log = jsonl(&state);
+
+    for n in [0, 1] {
+        let single = edit_line(&log, n, |v| v["proof"] = v["proof"][0].clone());
+        assert!(single.lines().nth(n).unwrap().contains("\"proof\":{"));
+        resolve(&single).expect("a single proof object resolves");
+    }
+    let bad = edit_line(&log, 1, |v| v["proof"] = json!("z123"));
+    assert_err_contains(resolve(&bad), "proof must be an object or an array");
+}
+
+/// Re-encodes a base64url (`u`) proofValue as base58btc (`z`): the same
+/// signature bytes, in the encoding 0.10.1 of affinidi-data-integrity wrote.
+fn to_base58_proof_value(proof: &mut Value) {
+    let u = proof["proofValue"].as_str().unwrap();
+    let bytes = affinidi_encoding::decode_base64url(u).unwrap();
+    proof["proofValue"] = json!(affinidi_encoding::encode_base58btc(&bytes));
+}
+
+/// v1.1 requires each suite's own proofValue encoding: base64url for
+/// ML-DSA. A base58btc ML-DSA proof (with a valid signature) is refused.
+#[tokio::test]
+async fn base58_ml_dsa_proof_value_is_refused() {
+    let base = base();
+    let pq = key(KeyType::MlDsa44);
+    let next = key(KeyType::MlDsa44);
+    let state = genesis(base, &[&pq], &[&next]).await;
+    let log = jsonl(&state);
+    assert!(log.contains("\"proofValue\":\"u"));
+    resolve(&log).expect("base64url proofValue resolves");
+
+    let z = edit_line(&log, 0, |v| to_base58_proof_value(&mut v["proof"][0]));
+    assert_err_contains(resolve(&z), "proofValue must be multibase 'u'");
+}
+
+/// The same rule holds for an ML-DSA witness proof.
+#[tokio::test]
+async fn base58_ml_dsa_witness_proof_value_is_refused() {
+    let base = base();
+    let k1 = key(KeyType::Ed25519);
+    let next = key(KeyType::Ed25519);
+    let (wdid, wkey) = generate_did_key_canonical(KeyType::MlDsa44).unwrap();
+    let mut params = v1_1_params(&[&next]);
+    params.witness = Some(Arc::new(Witnesses::Value {
+        threshold: 1,
+        witnesses: vec![Witness {
+            id: Multibase::new(&wdid),
+        }],
+    }));
+    let mut state = DIDWebVHState::default();
+    state
+        .create_log_entry(Some(at(base, 0)), &doc(), &params, &k1)
+        .await
+        .unwrap();
+    let mut secrets = ahash::HashMap::default();
+    secrets.insert(wdid, wkey);
+    let (entries, proofs) = state.log_entries_and_witness_proofs_mut();
+    didwebvh_rs::create::sign_witness_proofs(
+        proofs,
+        &entries[0],
+        &entries[0].get_active_witnesses(),
+        &secrets,
+    )
+    .await
+    .unwrap();
+
+    let mut witness_json = serde_json::to_value(state.witness_proofs()).unwrap();
+    let record = witness_json
+        .as_array_mut()
+        .and_then(|records| records.first_mut())
+        .expect("one witness record");
+    to_base58_proof_value(&mut record["proof"][0]);
+    let tampered = serde_json::from_value(witness_json).unwrap();
+
+    let entries = DIDWebVHState::parse_log_entries(&jsonl(&state)).unwrap();
+    let mut resolved = DIDWebVHState::default();
+    resolved.log_entries_mut().extend(entries);
+    resolved.set_witness_proofs(tampered);
+    let result = resolved.validate().and_then(|v| v.assert_complete());
+    assert_err_contains(result, "proofValue must be multibase 'u'");
+}
+
+/// The witnesses active before an entry witness it, so a v1.0 DID upgrades
+/// only with witnesses v1.1 permits: one whose witness is a P-256 key is
+/// refused, whether the upgrade restates the witnesses or not, and upgrades
+/// after a v1.0 entry replaces the witness.
+#[tokio::test]
+async fn upgrade_checks_inherited_v1_0_witnesses() {
+    let base = base();
+    let k1 = key(KeyType::Ed25519);
+    let k2 = key(KeyType::Ed25519);
+    let k3 = key(KeyType::Ed25519);
+    let k4 = key(KeyType::Ed25519);
+    let (p256_did, _) = generate_did_key(KeyType::P256).unwrap();
+    let (ed_did, _) = generate_did_key_canonical(KeyType::Ed25519).unwrap();
+    let one = |id: &str| {
+        Some(Arc::new(Witnesses::Value {
+            threshold: 1,
+            witnesses: vec![Witness {
+                id: Multibase::new(id),
+            }],
+        }))
+    };
+    let mut state = DIDWebVHState::default();
+    let params = Parameters {
+        update_keys: Some(Arc::new(vec![Multibase::new(mk(&k1))])),
+        next_key_hashes: Some(Arc::new(vec![hash(&k2)])),
+        witness: one(&p256_did),
+        ..Default::default()
+    };
+    state
+        .create_log_entry(Some(at(base, 0)), &doc(), &params, &k1)
+        .await
+        .expect("v1.0 genesis with a P-256 witness");
+
+    for restate in [false, true] {
+        assert_err_contains(
+            append(
+                &mut state,
+                1,
+                base,
+                |p| {
+                    p.method = Some(Version::V1_1);
+                    p.update_keys = None;
+                    p.next_key_hashes = hashes(&[&k3]);
+                    if restate {
+                        p.witness = one(&ed_did);
+                    }
+                },
+                &[&k2],
+            )
+            .await,
+            "replace them in a did:webvh:1.0 entry before upgrading",
+        );
+    }
+
+    // v1.0 entry 2 replaces the witness; entry 3 upgrades.
+    append(
+        &mut state,
+        1,
+        base,
+        |p| {
+            p.update_keys = Some(Arc::new(vec![Multibase::new(mk(&k2))]));
+            p.next_key_hashes = hashes(&[&k3]);
+            p.witness = one(&ed_did);
+        },
+        &[&k2],
+    )
+    .await
+    .expect("v1.0 entry replaces the P-256 witness");
+    append(
+        &mut state,
+        2,
+        base,
+        |p| {
+            p.method = Some(Version::V1_1);
+            p.update_keys = None;
+            p.next_key_hashes = hashes(&[&k4]);
+        },
+        &[&k3],
+    )
+    .await
+    .expect("the upgrade succeeds with a v1.1 witness");
+}
+
+/// Resolves `state`'s log with `resolve_log_owned` and returns its metadata.
+async fn resolved_metadata(state: &DIDWebVHState) -> didwebvh_rs::log_entry::MetaData {
+    let did = state.log_entries()[0].get_did_document().unwrap()["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let (_, meta) = DIDWebVHState::default()
+        .resolve_log_owned(&did, &jsonl(state), None)
+        .await
+        .expect("resolves");
+    meta
+}
+
+/// Resolution metadata says when a DID can no longer be updated, and leaves
+/// `updatable` out while it can (§Deactivate: "the DID Resolution Metadata
+/// indicates that the DID can no longer be updated").
+#[tokio::test]
+async fn metadata_reports_a_stopped_did() {
+    let base = base();
+    let (k1, k2) = (key(KeyType::Ed25519), key(KeyType::Ed25519));
+
+    // v1.1: nextKeyHashes [] stops updates.
+    let mut state = genesis(base, &[&k1], &[&k2]).await;
+    let meta = resolved_metadata(&state).await;
+    assert!(meta.updatable);
+    assert!(
+        serde_json::to_value(&meta)
+            .unwrap()
+            .get("updatable")
+            .is_none()
+    );
+    append(
+        &mut state,
+        1,
+        base,
+        |p| p.next_key_hashes = Some(Arc::new(vec![])),
+        &[&k2],
+    )
+    .await
+    .unwrap();
+    let meta = resolved_metadata(&state).await;
+    assert!(!meta.updatable);
+    assert!(!meta.deactivated);
+    assert_eq!(
+        serde_json::to_value(&meta).unwrap()["updatable"],
+        json!(false)
+    );
+
+    // v1.0: updateKeys [] without pre-rotation stops updates.
+    let mut state = v1_0_genesis(base, &k1, None).await;
+    assert!(resolved_metadata(&state).await.updatable);
+    append(
+        &mut state,
+        1,
+        base,
+        |p| p.update_keys = Some(Arc::new(vec![])),
+        &[&k1],
+    )
+    .await
+    .unwrap();
+    assert!(!resolved_metadata(&state).await.updatable);
+}

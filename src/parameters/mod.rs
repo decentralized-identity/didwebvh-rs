@@ -623,13 +623,29 @@ impl Parameters {
         }
 
         // v1.1: a witness `id` is the did:key of a key type v1.1 permits,
-        // in that key type's one multikey encoding.
-        if method.is_v1_1_or_later()
-            && let Some(witnesses) = &self.witness
-            && let Some(nodes) = witnesses.witnesses()
-        {
-            for w in nodes {
-                Self::validate_witness_key_v1_1(w.id.as_str())?;
+        // in that key type's one multikey encoding. That covers the list this
+        // entry sets and the list it inherits, and also the witnesses active
+        // before it, who must witness this entry with v1.1 proofs. An upgrade
+        // from v1.0 therefore needs v1.0 witnesses that v1.1 permits.
+        if method.is_v1_1_or_later() {
+            if let Some(witnesses) = &new_parameters.active_witness {
+                for w in witnesses.witnesses().into_iter().flatten() {
+                    Self::validate_witness_key_v1_1(w.id.as_str()).map_err(|e| {
+                        DIDWebVHError::parameter(
+                            "witness",
+                            format!(
+                                "{e}. The witnesses active before this entry must witness it \
+                                 under did:webvh:1.1; replace them in a did:webvh:1.0 entry \
+                                 before upgrading"
+                            ),
+                        )
+                    })?;
+                }
+            }
+            if let Some(witnesses) = &new_parameters.witness {
+                for w in witnesses.witnesses().into_iter().flatten() {
+                    Self::validate_witness_key_v1_1(w.id.as_str())?;
+                }
             }
         }
 
@@ -766,6 +782,21 @@ impl Parameters {
             }
         }
         Ok(())
+    }
+
+    /// Whether any key could sign a later entry, for *validated* parameters
+    /// (from [`Self::validate`]). `false` once the DID is deactivated, or
+    /// when no key is authorized: under v1.1 an empty `nextKeyHashes`; under
+    /// v1.0 an empty `updateKeys` with pre-rotation off.
+    pub fn is_updatable(&self) -> bool {
+        if self.deactivated == Some(true) {
+            return false;
+        }
+        if self.method.unwrap_or_default().is_v1_1_or_later() {
+            self.next_key_hashes.as_ref().is_some_and(|h| !h.is_empty())
+        } else {
+            self.pre_rotation_active || !self.active_update_keys.is_empty()
+        }
     }
 
     /// A v1.1 witness `id`: a did:key (or bare multikey) whose key type v1.1

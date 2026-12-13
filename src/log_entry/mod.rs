@@ -38,7 +38,7 @@ pub(crate) fn encode_sha256_multihash(digest: &[u8]) -> Vec<u8> {
 
 /// Resolved Document MetaData
 /// Returned as resolved Document MetaData on a successful resolve
-#[derive(Clone, Debug, Default, Deserialize, Serialize)]
+#[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct MetaData {
     /// The `<version_number>-<hash>` identifier for this log entry.
@@ -63,6 +63,42 @@ pub struct MetaData {
     pub witness: Option<Witnesses>,
     /// Watcher endpoints configured for this DID.
     pub watchers: Option<Vec<String>>,
+    /// Whether the DID can still be updated: `false` once no key is
+    /// authorized to sign a later entry (v1.1 `nextKeyHashes: []`, v1.0
+    /// `updateKeys: []` without pre-rotation) or it is deactivated. The
+    /// did:webvh v1.1 draft has resolution metadata say a DID "can no longer
+    /// be updated" without naming the property; this crate writes
+    /// `"updatable": false`, and leaves it out while the DID is updatable.
+    #[serde(default = "updatable_default", skip_serializing_if = "is_true")]
+    pub updatable: bool,
+}
+
+fn updatable_default() -> bool {
+    true
+}
+
+impl Default for MetaData {
+    fn default() -> Self {
+        MetaData {
+            version_id: String::new(),
+            version_number: 0,
+            version_time: String::new(),
+            created: String::new(),
+            updated: String::new(),
+            scid: String::new(),
+            portable: false,
+            deactivated: false,
+            witness: None,
+            watchers: None,
+            updatable: true,
+        }
+    }
+}
+
+// serde's skip_serializing_if takes the field by reference.
+#[allow(clippy::trivially_copy_pass_by_ref)]
+fn is_true(value: &bool) -> bool {
+    *value
 }
 
 /// Extracts raw public key bytes from a data integrity proof.
@@ -130,6 +166,7 @@ pub(crate) fn enforce_witness_proof_shape(
     if v1_1 {
         crate::key_auth::ProofKey::from_proof(proof)
             .and_then(|k| k.require_canonical())
+            .and_then(|()| crate::key_auth::require_canonical_proof_value(proof))
             .map_err(|e| DIDWebVHError::WitnessProofError(format!("witness proof: {e}")))?;
     }
     Ok(())
@@ -817,6 +854,7 @@ mod tests {
             deactivated: false,
             witness: None,
             watchers: None,
+            updatable: true,
         };
         let v = serde_json::to_value(&meta).unwrap();
         assert_eq!(v.get("versionNumber"), Some(&serde_json::json!(42)));

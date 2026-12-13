@@ -81,6 +81,31 @@ impl ProofKey {
     }
 }
 
+/// Errors unless `proof`'s `proofValue` uses the multibase encoding its
+/// cryptosuite specifies: base64url (`u`) for `mldsa44-jcs-2024` and
+/// `mldsa65-jcs-2024` (W3C Quantum-Resistant Cryptosuites), base58btc (`z`)
+/// for `eddsa-jcs-2022` (W3C EdDSA Cryptosuites). Applied to did:webvh v1.1
+/// proofs only; v1.0 logs keep verifying whatever encoding they used.
+pub(crate) fn require_canonical_proof_value(
+    proof: &DataIntegrityProof,
+) -> Result<(), DIDWebVHError> {
+    let expected = match proof.cryptosuite {
+        #[cfg(feature = "experimental-v1_1")]
+        CryptoSuite::MlDsa44Jcs2024 | CryptoSuite::MlDsa65Jcs2024 => 'u',
+        CryptoSuite::EddsaJcs2022 => 'z',
+        _ => return Ok(()),
+    };
+    let found = proof.proof_value.as_deref().and_then(|v| v.chars().next());
+    if found != Some(expected) {
+        return Err(DIDWebVHError::ValidationError(format!(
+            "{} proofValue must be multibase '{expected}' encoded in did:webvh v1.1, found {}",
+            proof.cryptosuite,
+            found.map_or_else(|| "none".to_string(), |c| format!("'{c}'")),
+        )));
+    }
+    Ok(())
+}
+
 /// The fixed fragment of a did:key verification method for key types whose
 /// multikey is base64url (`u…`): ML-DSA, under
 /// [did-key-spec#78](https://github.com/w3c-ccg/did-key-spec/pull/78).

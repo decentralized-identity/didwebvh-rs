@@ -884,6 +884,7 @@ impl DIDWebVHState {
                 .as_deref()
                 .cloned(),
             watchers: log_entry.validated_parameters.watchers.as_deref().cloned(),
+            updatable: !self.deactivated && log_entry.validated_parameters.is_updatable(),
         }
     }
 
