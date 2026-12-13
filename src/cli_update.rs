@@ -136,7 +136,7 @@ impl UpdateSecrets {
         if canonical_hash != hash {
             // The v1.1 signer: its id names the canonical multikey.
             let mut v1_1_secret = secret.clone();
-            v1_1_secret.id = format!("did:key:{canonical}#{canonical}");
+            v1_1_secret.id = crate::did_key::did_key_verification_method(&canonical);
             self.keys_hash.insert(canonical_hash.clone(), v1_1_secret);
             self.key_map.insert(canonical, canonical_hash);
         }

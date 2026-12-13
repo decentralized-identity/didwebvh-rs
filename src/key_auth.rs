@@ -81,21 +81,58 @@ impl ProofKey {
     }
 }
 
-/// The `<mk>` of a `did:key:<mk>#<mk>` verification method, requiring the
-/// body and fragment to be identical.
+/// The fixed fragment of a did:key verification method for key types whose
+/// multikey is base64url (`u…`): ML-DSA, under
+/// [did-key-spec#78](https://github.com/w3c-ccg/did-key-spec/pull/78).
+pub(crate) const DID_KEY_VM_FRAGMENT: &str = "vm";
+
+/// The `<mk>` of a did:key verification method: `did:key:<mk>#<mk>`, or
+/// `did:key:<mk>#vm` when `<mk>` is base64url (`u…`).
+///
+/// The did:webvh v1.1 draft writes `#<mk>`; did-key-spec#78 (approved, not
+/// yet merged) gives the base64url key types the fixed fragment `vm`, so
+/// that a post-quantum key is not repeated in the DID URL. Both are
+/// accepted. Either way the key is the DID *body* — the bytes the signature
+/// is verified against — so the fragment can never name a different key.
 pub(crate) fn did_key_multikey(vm: &str) -> Result<&str, DIDWebVHError> {
     let invalid = || {
         DIDWebVHError::ValidationError(format!(
             "verificationMethod ({vm}) must be a did:key DID URL of the form \
-             did:key:<multikey>#<multikey>"
+             did:key:<multikey>#<multikey>, or did:key:<multikey>#vm for a base64url \
+             (ML-DSA) multikey"
         ))
     };
     let (did, fragment) = vm.split_once('#').ok_or_else(invalid)?;
     let body = did.strip_prefix("did:key:").ok_or_else(invalid)?;
-    if body.is_empty() || body != fragment {
+    let fixed_fragment = fragment == DID_KEY_VM_FRAGMENT && body.starts_with('u');
+    if body.is_empty() || !(body == fragment || fixed_fragment) {
         return Err(invalid());
     }
     Ok(body)
+}
+
+/// The did:key verification method this crate writes for `multikey`:
+/// `did:key:<mk>#vm` for a base64url (ML-DSA) multikey, else
+/// `did:key:<mk>#<mk>`.
+pub(crate) fn did_key_verification_method(multikey: &str) -> String {
+    if multikey.starts_with('u') {
+        format!("did:key:{multikey}#{DID_KEY_VM_FRAGMENT}")
+    } else {
+        format!("did:key:{multikey}#{multikey}")
+    }
+}
+
+/// The key witness proofs are indexed by: a verification method in its
+/// `did:key:<mk>#<mk>` form, so that `#vm` and `#<mk>` proofs by the same
+/// witness are one witness ([`crate::witness::Witness::as_did_key`]).
+/// Anything else is returned unchanged (and so matches no witness).
+pub(crate) fn witness_index_key(vm: &str) -> std::borrow::Cow<'_, str> {
+    match did_key_multikey(vm) {
+        Ok(body) if !vm.ends_with(&format!("#{body}")) => {
+            std::borrow::Cow::Owned(format!("did:key:{body}#{body}"))
+        }
+        _ => std::borrow::Cow::Borrowed(vm),
+    }
 }
 
 /// Re-encodes a multikey in the encoding its key type requires (base64url
@@ -253,6 +290,29 @@ mod tests {
         assert!(did_key_multikey(&format!("did:web:{a}#{a}")).is_err());
         assert!(did_key_multikey(&format!("did:key:{a}")).is_err());
         assert!(did_key_multikey("did:key:#").is_err());
+    }
+
+    #[test]
+    fn did_key_vm_fragment_only_for_base64url_keys() {
+        let z = "z6MkgzBDcBFV3sk4ypPE5YXMZHmS213A3HpYY2LmcVKV15jr";
+        let u = "ukCAAAA";
+        assert_eq!(did_key_multikey(&format!("did:key:{u}#vm")).unwrap(), u);
+        assert_eq!(did_key_multikey(&format!("did:key:{u}#{u}")).unwrap(), u);
+        assert!(did_key_multikey(&format!("did:key:{z}#vm")).is_err());
+        assert!(did_key_multikey(&format!("did:key:{u}#key-1")).is_err());
+        assert!(did_key_multikey("did:key:#vm").is_err());
+
+        assert_eq!(did_key_verification_method(u), format!("did:key:{u}#vm"));
+        assert_eq!(did_key_verification_method(z), format!("did:key:{z}#{z}"));
+        assert_eq!(
+            witness_index_key(&format!("did:key:{u}#vm")),
+            format!("did:key:{u}#{u}")
+        );
+        assert_eq!(
+            witness_index_key(&format!("did:key:{z}#{z}")),
+            format!("did:key:{z}#{z}")
+        );
+        assert_eq!(witness_index_key("did:key:x#y"), "did:key:x#y");
     }
 
     #[test]

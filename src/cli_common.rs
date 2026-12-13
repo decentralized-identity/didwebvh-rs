@@ -176,7 +176,7 @@ pub(crate) fn prompt_keys(v1_1: bool) -> Result<Vec<Secret>, DIDWebVHError> {
                 if v1_1 {
                     // v1.1 names the key by its canonical multikey.
                     let mk = public_multikey(&key, true)?;
-                    key.id = format!("did:key:{mk}#{mk}");
+                    key.id = crate::did_key::did_key_verification_method(&mk);
                 }
                 keys.push(key);
             }

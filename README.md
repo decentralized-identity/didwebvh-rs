@@ -716,6 +716,15 @@ What changes in a v1.1 log (`"method": "did:webvh:1.1"`):
   `did_key::generate_did_key_canonical`; the hash for `nextKeyHashes`
   is `Secret::get_public_multikey_hash()`. A base58btc (`z…`) ML-DSA
   key is refused under v1.1.
+- **`did:key` verification methods.** Signers and witnesses are named by
+  a `did:key` DID URL. For Ed25519 that is `did:key:z6Mk…#z6Mk…`. For
+  ML-DSA this crate writes the fixed fragment `#vm`
+  (`did:key:ukS…#vm`), from
+  [did-key-spec#78](https://github.com/w3c-ccg/did-key-spec/pull/78)
+  (approved, not yet merged). That saves the second ~2.6 KB copy of an
+  ML-DSA-65 key in every proof. The did:webvh v1.1 draft still writes
+  `#<multikey>`, and both forms are accepted when verifying. Either way
+  the key is read from the DID itself, never from the fragment.
 
 ```rust
 use didwebvh_rs::prelude::*;

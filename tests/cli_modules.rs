@@ -338,7 +338,8 @@ mod cli_tests {
             .expect("found by v1.1 hash");
         let mk = found.get_public_multikey().unwrap();
         assert!(mk.starts_with("ukC"));
-        assert_eq!(found.id, format!("did:key:{mk}#{mk}"));
+        // did-key-spec#78: an ML-DSA did:key uses the fixed fragment `vm`.
+        assert_eq!(found.id, format!("did:key:{mk}#vm"));
     }
 
     /// A v1.1 DID cannot be created without a next key.

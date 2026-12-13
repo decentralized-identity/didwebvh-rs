@@ -18,6 +18,9 @@
     The suites are `eddsa-jcs-2022`, `mldsa44-jcs-2024` and
     `mldsa65-jcs-2024`, each bound to its key type, and
     `mldsa87-jcs-2024` is refused. ML-DSA multikeys must be base64url.
+    ML-DSA signers and witnesses are written as `did:key:u…#vm`
+    ([did-key-spec#78](https://github.com/w3c-ccg/did-key-spec/pull/78));
+    `did:key:<mk>#<mk>`, as the draft writes, is accepted too.
     Witnesses may use the v1.1 suites. Duplicate `nextKeyHashes` values are
     refused (the v1.1 schema's `uniqueItems`).
   - Upgrading v1.0 → v1.1, with or without v1.0 pre-rotation. The SCID
@@ -28,7 +31,7 @@
     `method(..)`. `create_did` signs a v1.1 first entry with every
     authorization key.
   - `Version::V1_1`, `Version::is_supported()`,
-    `did_key::generate_did_key_canonical` and
+    `did_key::generate_did_key_canonical`, `did_key::did_key_verification_method` and
     `WitnessVerifyOptions::check_proof_shape_for(proof, version)`.
   - CLI: a version choice when creating, an *Upgrade to v1.1* operation,
     ML-DSA-44/65 key choices, and multi-key signing for v1.1 DIDs.

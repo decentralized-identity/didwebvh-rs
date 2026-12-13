@@ -39,10 +39,20 @@ pub fn generate_did_key(key_type: KeyType) -> Result<(String, Secret), DIDWebVHE
     }
 }
 
+/// The did:key verification method (DID URL) for `multikey`, as this crate
+/// writes it: `did:key:<mk>#vm` for a base64url (ML-DSA) multikey, as
+/// [did-key-spec#78](https://github.com/w3c-ccg/did-key-spec/pull/78)
+/// specifies, otherwise `did:key:<mk>#<mk>`. Both forms are accepted when
+/// verifying.
+pub fn did_key_verification_method(multikey: &str) -> String {
+    crate::key_auth::did_key_verification_method(multikey)
+}
+
 /// Generate a fresh `did:key` whose multikey is in the encoding its key
 /// type requires — base64url (`u…`) for ML-DSA, as the W3C Quantum-Resistant
 /// Cryptosuites draft and did:webvh v1.1 require, base58btc (`z…`) otherwise
-/// — and return `(did, secret)` with `secret.id` set to `did:key:{mk}#{mk}`.
+/// — and return `(did, secret)` with `secret.id` set to the key's
+/// verification method (see [`did_key_verification_method`]).
 ///
 /// Use this for did:webvh v1.1 signing and witness keys. For classical key
 /// types it is the same as [`generate_did_key`]; for ML-DSA it differs only
@@ -57,7 +67,7 @@ pub fn generate_did_key_canonical(key_type: KeyType) -> Result<(String, Secret),
         .get_public_multikey()
         .map_err(|e| DIDWebVHError::DIDError(format!("multikey encoding failed: {e}")))?;
     let did = format!("did:key:{mk}");
-    secret.id = format!("{did}#{mk}");
+    secret.id = crate::key_auth::did_key_verification_method(&mk);
     Ok((did, secret))
 }
 

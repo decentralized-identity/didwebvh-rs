@@ -6,7 +6,7 @@
  */
 use std::{fs::File, sync::Arc};
 
-use crate::DIDWebVHError;
+use crate::{DIDWebVHError, key_auth::witness_index_key};
 use affinidi_data_integrity::DataIntegrityProof;
 use ahash::HashMap;
 use serde::{Deserialize, Serialize};
@@ -94,15 +94,18 @@ impl WitnessProofCollection {
 
         if !future_entry {
             // Check if proof has an earlier version, remove it if so
-            if let Some((p_version, p_id, p)) =
-                self.witness_version.get_mut(&proof.verification_method)
+            if let Some((p_version, p_id, p)) = self
+                .witness_version
+                .get_mut(&*witness_index_key(&proof.verification_method))
             {
                 if &id > p_id {
                     // Remove the earlier proof
                     for e in self.proofs.0.iter_mut() {
                         if e.version_id == *p_version {
-                            e.proof
-                                .retain(|i| i.verification_method != p.verification_method);
+                            e.proof.retain(|i| {
+                                witness_index_key(&i.verification_method)
+                                    != witness_index_key(&p.verification_method)
+                            });
                         }
                     }
                 }
@@ -135,7 +138,7 @@ impl WitnessProofCollection {
 
         // Update the pointer to latest witness version proof
         self.witness_version.insert(
-            proof.verification_method.clone(),
+            witness_index_key(&proof.verification_method).into_owned(),
             (version_id, id, rc_proof),
         );
 
@@ -273,7 +276,9 @@ impl WitnessProofCollection {
 
             // Walk through each proof for this versionID
             for p in &v.proof {
-                if let Some((_, proof_id, _)) = self.witness_version.get_mut(&p.verification_method)
+                if let Some((_, proof_id, _)) = self
+                    .witness_version
+                    .get_mut(&*witness_index_key(&p.verification_method))
                 {
                     if &id > proof_id {
                         *proof_id = id;
@@ -281,7 +286,7 @@ impl WitnessProofCollection {
                 } else {
                     // Create new witness record
                     self.witness_version.insert(
-                        p.verification_method.clone(),
+                        witness_index_key(&p.verification_method).into_owned(),
                         (v.version_id.clone(), id, p.clone()),
                     );
                 }
@@ -308,7 +313,7 @@ impl WitnessProofCollection {
 
             // Remove older proofs
             v.proof
-                .retain(|p| &id >= if let Some((_, proof_id, _)) = self.witness_version.get(&p.verification_method) { proof_id } else {&0});
+                .retain(|p| &id >= if let Some((_, proof_id, _)) = self.witness_version.get(&*witness_index_key(&p.verification_method)) { proof_id } else {&0});
 
             // If version has no proofs, then remove it
              !v.proof.is_empty()

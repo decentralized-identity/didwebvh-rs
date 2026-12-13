@@ -976,8 +976,10 @@ async fn v1_0_entries_stay_eddsa_only() {
             .is_err()
     );
 
-    // A v1.0 genesis signed with ML-DSA is refused.
-    let pq = key(KeyType::MlDsa44);
+    // A v1.0 genesis signed with ML-DSA is refused. (Long-form id: v1.0
+    // never uses the `#vm` fragment, so the writer would stop a `#vm` key
+    // before the resolver is reached.)
+    let pq = long_form(&key(KeyType::MlDsa44));
     let mut v1_0 = DIDWebVHState::default();
     let params = Parameters {
         update_keys: Some(Arc::new(vec![Multibase::new(mk(&pq))])),
@@ -1099,4 +1101,166 @@ async fn duplicate_next_key_hashes_refused() {
         state.create_log_entry(None, &doc(), &params, &k1).await,
         "more than once",
     );
+}
+
+// ---------------------------------------------------------------------------
+// did:key `#vm` fragment (w3c-ccg/did-key-spec#78)
+// ---------------------------------------------------------------------------
+
+/// The same key as `key`, with its verification method in the long form
+/// `did:key:<mk>#<mk>` (what the did:webvh v1.1 draft writes).
+fn long_form(key: &Secret) -> Secret {
+    let mut k = key.clone();
+    let mk = mk(&k);
+    k.id = format!("did:key:{mk}#{mk}");
+    k
+}
+
+/// ML-DSA keys are written as `did:key:u…#vm`; Ed25519 keeps `#<mk>`.
+/// Both forms verify, and mixing them across entries is fine.
+#[tokio::test]
+async fn vm_fragment_written_and_both_forms_verify() {
+    let base = base();
+    let ed = key(KeyType::Ed25519);
+    let pq = key(KeyType::MlDsa65);
+    let next = key(KeyType::MlDsa44);
+    let after = key(KeyType::MlDsa65);
+    assert_eq!(pq.id, format!("did:key:{}#vm", mk(&pq)));
+    assert_eq!(ed.id, format!("did:key:{0}#{0}", mk(&ed)));
+
+    let mut state = genesis(base, &[&ed, &pq], &[&next]).await;
+    let first = serde_json::to_value(&state.log_entries()[0].log_entry).unwrap();
+    let vms: Vec<&str> = first["proof"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|p| p["verificationMethod"].as_str().unwrap())
+        .collect();
+    assert!(vms.iter().any(|v| v.ends_with("#vm")), "{vms:?}");
+
+    // Entry 2 signed with the long form of an ML-DSA key.
+    append(
+        &mut state,
+        1,
+        base,
+        |p| p.next_key_hashes = hashes(&[&after]),
+        &[&long_form(&next)],
+    )
+    .await
+    .expect("long form #<mk> still accepted");
+    append(&mut state, 2, base, |_| {}, &[&after])
+        .await
+        .unwrap();
+    resolve(&jsonl(&state)).expect("mixed #vm and #<mk> log resolves");
+}
+
+/// `#vm` is only for base64url keys, and no other fragment is accepted.
+#[tokio::test]
+async fn vm_fragment_rules() {
+    let base = base();
+    let k1 = key(KeyType::Ed25519);
+    let ed = key(KeyType::Ed25519);
+    let pq = key(KeyType::MlDsa44);
+    let state = genesis(base, &[&k1], &[&ed, &pq]).await;
+    let prev = &state.log_entries()[0].log_entry;
+    let log = jsonl(&state);
+
+    let refused = |vm: String| {
+        let mut k = pq.clone();
+        k.id = vm;
+        k
+    };
+    // Ed25519 with #vm.
+    let mut ed_vm = ed.clone();
+    ed_vm.id = format!("did:key:{}#vm", mk(&ed));
+    // ML-DSA with some other fragment.
+    let other = refused(format!("did:key:{}#key-1", mk(&pq)));
+    for (signer, suite) in [
+        (&ed_vm, CryptoSuite::EddsaJcs2022),
+        (&other, CryptoSuite::MlDsa44Jcs2024),
+    ] {
+        let bad = forge(prev, 2, at(base, 1), json!({}), &[(signer, suite)]).await;
+        assert!(
+            resolve(&format!("{log}\n{}", line(&bad))).is_err(),
+            "{} must be refused",
+            &signer.id[signer.id.len() - 6..]
+        );
+    }
+    // A base58btc (non-canonical) ML-DSA key with #vm.
+    let (_, legacy) = generate_did_key(KeyType::MlDsa44).unwrap();
+    let mut legacy_vm = legacy.clone();
+    legacy_vm.id = format!("did:key:{}#vm", legacy.get_public_keymultibase().unwrap());
+    let bad = forge(
+        prev,
+        2,
+        at(base, 1),
+        json!({}),
+        &[(&legacy_vm, CryptoSuite::MlDsa44Jcs2024)],
+    )
+    .await;
+    assert!(resolve(&format!("{log}\n{}", line(&bad))).is_err());
+
+    // Control: the same ML-DSA key with #vm is accepted.
+    let good = forge(
+        prev,
+        2,
+        at(base, 1),
+        json!({}),
+        &[(&pq, CryptoSuite::MlDsa44Jcs2024)],
+    )
+    .await;
+    resolve(&format!("{log}\n{}", line(&good))).expect("#vm accepted");
+}
+
+/// Witness proofs with `#vm` and `#<mk>` count for the same witness; two
+/// ML-DSA witnesses, one in each form, meet a threshold of 2.
+#[tokio::test]
+async fn vm_fragment_witness_proofs_count() {
+    let base = base();
+    let k1 = key(KeyType::Ed25519);
+    let next = key(KeyType::Ed25519);
+    let (w1_did, w1) = generate_did_key_canonical(KeyType::MlDsa44).unwrap();
+    let (w2_did, w2) = generate_did_key_canonical(KeyType::MlDsa65).unwrap();
+    assert!(w1.id.ends_with("#vm"));
+
+    let mut params = v1_1_params(&[&next]);
+    params.witness = Some(Arc::new(Witnesses::Value {
+        threshold: 2,
+        witnesses: vec![
+            Witness {
+                id: Multibase::new(&w1_did),
+            },
+            Witness {
+                id: Multibase::new(&w2_did),
+            },
+        ],
+    }));
+    let mut state = DIDWebVHState::default();
+    state
+        .create_log_entry(Some(at(base, 0)), &doc(), &params, &k1)
+        .await
+        .unwrap();
+
+    let mut secrets = ahash::HashMap::default();
+    secrets.insert(w1_did, w1);
+    secrets.insert(w2_did, long_form(&w2));
+    let (entries, proofs) = state.log_entries_and_witness_proofs_mut();
+    didwebvh_rs::create::sign_witness_proofs(
+        proofs,
+        &entries[0],
+        &entries[0].get_active_witnesses(),
+        &secrets,
+    )
+    .await
+    .unwrap();
+    let proofs = state.witness_proofs().clone();
+    let entries = DIDWebVHState::parse_log_entries(&jsonl(&state)).unwrap();
+    let mut resolved = DIDWebVHState::default();
+    resolved.log_entries_mut().extend(entries);
+    resolved.set_witness_proofs(proofs);
+    resolved
+        .validate()
+        .expect("both witnesses counted")
+        .assert_complete()
+        .unwrap();
 }
