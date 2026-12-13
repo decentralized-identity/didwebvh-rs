@@ -333,6 +333,10 @@ async fn wait_until(time: SystemTime) -> Result<(), DIDWebVHError> {
 /// No timer is available here without a JavaScript runtime binding, so a
 /// second entry within the same second is refused instead of waited for.
 #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
+#[allow(
+    clippy::unused_async,
+    reason = "keeps the signature of the native version, which awaits a timer"
+)]
 async fn wait_until(time: SystemTime) -> Result<(), DIDWebVHError> {
     if time > affinidi_time::now() {
         return Err(DIDWebVHError::LogEntryError(
