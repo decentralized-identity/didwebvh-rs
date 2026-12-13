@@ -212,13 +212,3 @@ harness = false
 name = "did_benchmarks_nightly"
 required-features = ["nightly"]
 
-
-# TEMPORARY (development only, do not release): build against the unreleased
-# affinidi-encoding 0.2.2 / affinidi-secrets-resolver 0.7.3 (base64url ML-DSA
-# multikeys), pinned to the commit that merged affinidi/affinidi-tdk-rs#1245
-# into the TDK main branch (its PR branch is deleted). Remove once those versions
-# are on crates.io.
-[patch.crates-io]
-affinidi-encoding = { git = "https://github.com/affinidi/affinidi-tdk-rs", rev = "cf4f3f85897ec04c33459207c9e9265b6897b9bb" }
-affinidi-secrets-resolver = { git = "https://github.com/affinidi/affinidi-tdk-rs", rev = "cf4f3f85897ec04c33459207c9e9265b6897b9bb" }
-affinidi-crypto = { git = "https://github.com/affinidi/affinidi-tdk-rs", rev = "cf4f3f85897ec04c33459207c9e9265b6897b9bb" }

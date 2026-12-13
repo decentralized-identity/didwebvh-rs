@@ -30,7 +30,8 @@ checksum = "320119579fcad9c21884f5c4861d16174d0e06250625266f50fe6898340abefa"
 [[package]]
 name = "affinidi-crypto"
 version = "0.5.3"
-source = "git+https://github.com/affinidi/affinidi-tdk-rs?rev=cf4f3f85897ec04c33459207c9e9265b6897b9bb#cf4f3f85897ec04c33459207c9e9265b6897b9bb"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "003b96692f81fc61fd8d937cbeca7760e3c788715b89a729beaa1b95368a66e3"
 dependencies = [
  "affinidi-encoding",
  "base64 0.23.1",
@@ -95,7 +96,8 @@ dependencies = [
 [[package]]
 name = "affinidi-encoding"
 version = "0.2.2"
-source = "git+https://github.com/affinidi/affinidi-tdk-rs?rev=cf4f3f85897ec04c33459207c9e9265b6897b9bb#cf4f3f85897ec04c33459207c9e9265b6897b9bb"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "8040450c33cdbe7302e0c1a4ac8fb40c4faaa4dabd9edc158bea72b9f48b4fa8"
 dependencies = [
  "base64 0.23.1",
  "bs58 0.5.1",
@@ -120,7 +122,8 @@ dependencies = [
 [[package]]
 name = "affinidi-secrets-resolver"
 version = "0.7.3"
-source = "git+https://github.com/affinidi/affinidi-tdk-rs?rev=cf4f3f85897ec04c33459207c9e9265b6897b9bb#cf4f3f85897ec04c33459207c9e9265b6897b9bb"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "14bf597d93b071753adfef09a4917f9c851df8ed2aa47de63050cf1827624f2f"
 dependencies = [
  "affinidi-crypto",
  "affinidi-encoding",
