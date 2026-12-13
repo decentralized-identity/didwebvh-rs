@@ -54,16 +54,16 @@ dependencies = [
 
 [[package]]
 name = "affinidi-data-integrity"
-version = "0.10.1"
+version = "0.11.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "68de5c67e6ff9f4979b089406dfbf544a6394789ce867c23e8bc445a964ccdb8"
+checksum = "9a52034900cfd67f5bb55ce1c877b27ee48b8ea97d7b96c3b00404d7f23285ac"
 dependencies = [
  "affinidi-crypto",
  "affinidi-encoding",
  "affinidi-rdf-encoding",
  "affinidi-secrets-resolver",
+ "affinidi-time",
  "async-trait",
- "chrono",
  "ed25519-dalek 3.0.0",
  "multibase 0.9.3",
  "serde",
@@ -1508,7 +1508,7 @@ dependencies = [
 
 [[package]]
 name = "didwebvh-rs"
-version = "0.10.0"
+version = "0.10.1"
 dependencies = [
  "affinidi-data-integrity",
  "affinidi-did-common",

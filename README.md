@@ -47,7 +47,7 @@ Add this to your `Cargo.toml`:
 
 ```toml
 [dependencies]
-didwebvh-rs = "0.9.1"
+didwebvh-rs = "0.10.1"
 ```
 
 Then:
@@ -160,7 +160,7 @@ To use the library without network support (e.g. for local file validation only)
 
 ```toml
 [dependencies]
-didwebvh-rs = { version = "0.9.1", default-features = false }
+didwebvh-rs = { version = "0.10.1", default-features = false }
 ```
 
 ## Convenience API
@@ -289,7 +289,7 @@ DID creation and management experience as the built-in wizard.
 
 ```toml
 [dependencies]
-didwebvh-rs = { version = "0.9.1", features = ["cli"] }
+didwebvh-rs = { version = "0.10.1", features = ["cli"] }
 ```
 
 ### Interactive DID Creation
@@ -576,7 +576,7 @@ PQC-aware implementations.
 
 ```toml
 [dependencies]
-didwebvh-rs = { version = "0.9.1", features = ["experimental-pqc"] }
+didwebvh-rs = { version = "0.10.1", features = ["experimental-pqc"] }
 ```
 
 Each key type is accepted with exactly one suite, and a log-entry proof
