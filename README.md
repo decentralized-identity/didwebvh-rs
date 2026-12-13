@@ -409,6 +409,14 @@ This tool will save the output to
 - did.jsonl (LogEntries)
 - did-witness.json (Witness Proofs)
 
+To compare did:webvh 1.0 with the draft 1.1 on the same 10-year scenario
+(120 monthly key rotations, 3 witnesses), add `--spec`:
+
+```Bash
+cargo run --release --example generate_history \
+    --features experimental-pqc,experimental-v1_1 -- --spec v1.1 -k ml-dsa-65
+```
+
 ### Criterion Benchmarks (stable Rust)
 
 Run the full benchmark suite using [Criterion](https://crates.io/crates/criterion):
