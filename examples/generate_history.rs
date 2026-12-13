@@ -680,11 +680,13 @@ async fn witness_log_entry(
 
     for witness in witness_nodes {
         let key = witness.id.as_str().split_at(8);
-        // Get secret for Witness
-        let Some(secret) = secrets
-            .get_secret(&[witness.id.as_str(), "#", key.1].concat())
-            .await
-        else {
+        // Get secret for Witness: its id is the witness's verification method
+        // (`did:key:<mk>#vm` for an ML-DSA key under v1.1, else `#<mk>`).
+        #[cfg(feature = "experimental-v1_1")]
+        let vm = didwebvh_rs::did_key::did_key_verification_method(key.1);
+        #[cfg(not(feature = "experimental-v1_1"))]
+        let vm = [witness.id.as_str(), "#", key.1].concat();
+        let Some(secret) = secrets.get_secret(&vm).await else {
             bail!("Couldn't find secret for witness ({})!", witness.id)
         };
 
