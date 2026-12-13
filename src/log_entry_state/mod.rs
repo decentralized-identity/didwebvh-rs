@@ -6,7 +6,6 @@ use crate::{
     parameters::Parameters,
     witness::Witnesses,
 };
-use chrono::{DateTime, FixedOffset};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
@@ -99,7 +98,7 @@ impl LogEntryState {
         self.log_entry.get_version_time_string()
     }
 
-    pub(crate) fn get_version_time(&self) -> DateTime<FixedOffset> {
+    pub(crate) fn get_version_time(&self) -> std::time::SystemTime {
         self.log_entry.get_version_time()
     }
 
@@ -128,10 +127,15 @@ impl LogEntryState {
 
 #[cfg(test)]
 mod tests {
+    #[allow(unused_imports)]
+    use std::time::{Duration, SystemTime};
+    #[allow(dead_code)]
+    fn ts(t: SystemTime) -> affinidi_time::Rfc3339Timestamp {
+        affinidi_time::Rfc3339Timestamp::from_system_time_secs(t).unwrap()
+    }
     use super::*;
     use crate::log_entry::spec_1_0::LogEntry1_0;
     use crate::parameters::spec_1_0::Parameters1_0;
-    use chrono::Utc;
     use serde_json::json;
 
     fn make_entry(version_id: &str, version_number: u32) -> LogEntryState {
@@ -141,7 +145,7 @@ mod tests {
                 proof: vec![],
                 parameters: Parameters1_0::default(),
                 version_id: version_id.to_string(),
-                version_time: Utc::now().fixed_offset(),
+                version_time: ts(SystemTime::now()),
                 state: json!({"id": "did:webvh:scid123:example.com"}),
             }),
             validated_parameters: Parameters::default(),

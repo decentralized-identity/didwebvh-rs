@@ -1,6 +1,6 @@
 [package]
 name = "didwebvh-rs"
-version = "0.9.1"
+version = "0.10.0"
 description = "Implementation of the did:webvh method in Rust"
 repository = "https://github.com/decentralized-identity/didwebvh-rs"
 edition = "2024"
@@ -24,7 +24,7 @@ ignored = ["getrandom"]
 [features]
 default = ["network"]
 ssi = ["dep:ssi", "network"]
-network = ["dep:reqwest", "dep:tokio", "dep:futures-util"]
+network = ["dep:reqwest", "tokio/net", "dep:futures-util"]
 rustls = ["network", "reqwest/rustls"]
 native-tls = ["network", "reqwest/native-tls"]
 cli = ["dep:dialoguer", "dep:console"]
@@ -52,15 +52,15 @@ experimental-pqc = [
 ]
 
 [dependencies]
-affinidi-data-integrity = { version = ">=0.10.1, <0.11" }
+affinidi-data-integrity = { version = ">=0.10.1, <0.12" }
 affinidi-did-common = ">=0.6, <0.7"
+affinidi-time = "0.1"
 affinidi-secrets-resolver = ">=0.7, <0.8"
 
 ahash = { version = "0.8", features = ["serde"] }
 arbitrary = { version = "1", features = ["derive"], optional = true }
 async-trait = "0.1"
 base58 = "0.2"
-chrono = { version = "0.4", features = ["serde"] }
 reqwest = { version = "0.13", optional = true }
 serde = { version = "1.0", features = ["derive", "rc"] }
 serde_json = "1.0"
@@ -69,8 +69,6 @@ serde_with = "3.20"
 sha2 = "0.11"
 ssi = { version = "0.16", features = ["secp384r1"], optional = true }
 thiserror = "2.0"
-# Only the `network` code uses tokio at runtime.
-tokio = { version = "1", optional = true }
 tracing = { version = "0.1" }
 percent-encoding = "2.3"
 url = "2.5"
@@ -80,14 +78,18 @@ getrandom = { version = "0.4", features = ["wasm_js"] }
 console = { version = "0.16", optional = true }
 dialoguer = { version = "0.12", optional = true }
 
+# `time`: a new log entry waits for the next whole second when the previous
+# entry has the current one (versionTime must strictly increase). This is
+# needed offline too, so tokio itself is not optional here.
+#
 # The native DNS guard (`host_policy::guarded_dns_resolver`) calls
-# `tokio::net::lookup_host`, so `network` needs tokio's `net`. It is set here,
-# not as `tokio/net` in the feature, because the feature would also turn `net`
-# on for wasm32-unknown-unknown, where it does not build. Optional, so that
-# offline log verification (`default-features = false`) does not pull `net`,
-# which wasm32-wasip3 does not support either.
+# `tokio::net::lookup_host`, so `network` turns on `tokio/net`. tokio is a
+# dependency of this target table only (the browser build never uses it), so
+# that feature cannot reach wasm32-unknown-unknown, where `net` does not
+# build. Offline log verification (`default-features = false`) does not pull
+# `net`, which wasm32-wasip3 does not support either.
 [target.'cfg(not(all(target_arch = "wasm32", target_os = "unknown")))'.dependencies]
-tokio = { version = "1", features = ["net"], optional = true }
+tokio = { version = "1", features = ["time"] }
 
 # reqwest's browser client reads a body in chunks only through
 # `Response::bytes_stream`, which needs its `stream` feature. The chunks are
@@ -196,3 +198,4 @@ harness = false
 [[bench]]
 name = "did_benchmarks_nightly"
 required-features = ["nightly"]
+

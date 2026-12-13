@@ -28,11 +28,13 @@
 
 #![cfg(feature = "experimental-pqc")]
 
+#[allow(unused_imports)]
+use std::time::{Duration, SystemTime};
+
 use std::sync::Arc;
 
 use affinidi_data_integrity::{DataIntegrityProof, SignOptions, crypto_suites::CryptoSuite};
 use affinidi_secrets_resolver::secrets::Secret;
-use chrono::{Duration, Utc};
 use didwebvh_rs::{
     DIDWebVHError, DIDWebVHState, Multibase,
     did_key::generate_did_key,
@@ -196,7 +198,7 @@ fn hash_param(key: &Secret) -> Arc<Vec<Multibase>> {
 /// changes the document, and a document update under the rotated key — then
 /// validates the whole log from scratch.
 async fn create_update_pre_rotate_and_validate(key_type: KeyType, suite: CryptoSuite) {
-    let base_time = (Utc::now() - Duration::seconds(100)).fixed_offset();
+    let base_time = SystemTime::now() - Duration::from_secs(100);
     let (_, k1) = generate_did_key(key_type).expect("generate K1");
     let (_, k2) = generate_did_key(key_type).expect("generate K2");
     let (_, k3) = generate_did_key(key_type).expect("generate K3");
@@ -232,7 +234,7 @@ async fn create_update_pre_rotate_and_validate(key_type: KeyType, suite: CryptoS
     };
     state
         .create_log_entry(
-            Some(base_time + Duration::seconds(1)),
+            Some(base_time + Duration::from_secs(1)),
             &did_doc(&did, &k2, "https://example.com/2"),
             &params,
             &k2,
@@ -248,7 +250,7 @@ async fn create_update_pre_rotate_and_validate(key_type: KeyType, suite: CryptoS
     };
     state
         .create_log_entry(
-            Some(base_time + Duration::seconds(2)),
+            Some(base_time + Duration::from_secs(2)),
             &did_doc(&did, &k3, "https://example.com/3"),
             &params,
             &k3,

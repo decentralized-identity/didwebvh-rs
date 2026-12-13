@@ -8,8 +8,8 @@
  *   Step 5: Fully validated WebVH DID result
  */
 
-use chrono::{Duration, Utc};
 use std::sync::Arc;
+use std::time::Duration;
 use tracing::{debug, error};
 
 use crate::{
@@ -323,7 +323,7 @@ impl DIDWebVHState {
             3600_u32
         };
 
-        self.expires = Utc::now().fixed_offset() + Duration::seconds(i64::from(ttl));
+        self.expires = crate::Expiry(affinidi_time::now() + Duration::from_secs(u64::from(ttl)));
 
         let ok_until = last_log_entry.get_version_id().to_string();
         Ok(ValidationReport {
@@ -335,13 +335,18 @@ impl DIDWebVHState {
 
 #[cfg(test)]
 mod tests {
+    #[allow(unused_imports)]
+    use std::time::{Duration, SystemTime};
+    #[allow(dead_code)]
+    fn ts(t: SystemTime) -> affinidi_time::Rfc3339Timestamp {
+        affinidi_time::Rfc3339Timestamp::from_system_time_secs(t).unwrap()
+    }
     use crate::{
         DIDWebVHState, Multibase,
         log_entry_state::{LogEntryState, LogEntryValidationStatus},
         parameters::Parameters,
         test_utils::{did_doc_with_key, generate_signing_key},
     };
-    use chrono::{Duration, Utc};
     use serde_json::json;
     use std::sync::Arc;
 
@@ -351,7 +356,7 @@ mod tests {
     /// instead of duplicating the setup. After creation, the validation status is
     /// reset to `NotValidated` so that `validate()` can be exercised from scratch.
     async fn create_single_entry_state(ttl: Option<u32>) -> DIDWebVHState {
-        let base_time = (Utc::now() - Duration::seconds(10)).fixed_offset();
+        let base_time = SystemTime::now() - Duration::from_secs(10);
         let key = generate_signing_key();
         let params = Parameters {
             update_keys: Some(Arc::new(vec![Multibase::new(
@@ -399,7 +404,7 @@ mod tests {
     /// resolvers need to know the DID is no longer active.
     #[tokio::test]
     async fn test_validate_deactivated_stops_processing() {
-        let base_time = (Utc::now() - Duration::seconds(100)).fixed_offset();
+        let base_time = SystemTime::now() - Duration::from_secs(100);
         let key = generate_signing_key();
         let params = Parameters {
             update_keys: Some(Arc::new(vec![Multibase::new(
@@ -426,7 +431,7 @@ mod tests {
         };
         state
             .create_log_entry(
-                Some(base_time + Duration::seconds(1)),
+                Some(base_time + Duration::from_secs(1)),
                 &actual_doc,
                 &deact_params,
                 &key,
@@ -460,7 +465,7 @@ mod tests {
     async fn test_validate_entries_past_deactivation_reported() {
         use super::TruncationReason;
 
-        let base_time = (Utc::now() - Duration::seconds(1000)).fixed_offset();
+        let base_time = SystemTime::now() - Duration::from_secs(1000);
         let key = generate_signing_key();
         let params = Parameters {
             update_keys: Some(Arc::new(vec![Multibase::new(
@@ -481,7 +486,7 @@ mod tests {
         // Legit deactivation entry.
         state
             .create_log_entry(
-                Some(base_time + Duration::seconds(1)),
+                Some(base_time + Duration::from_secs(1)),
                 &actual_doc,
                 &Parameters {
                     update_keys: Some(Arc::new(vec![])),
@@ -503,7 +508,7 @@ mod tests {
             log_entry: crate::log_entry::LogEntry::Spec1_0(
                 crate::log_entry::spec_1_0::LogEntry1_0 {
                     version_id: "3-ZZZZattackerappended".to_string(),
-                    version_time: (base_time + Duration::seconds(2)).fixed_offset(),
+                    version_time: ts(base_time + Duration::from_secs(2)),
                     parameters: crate::parameters::spec_1_0::Parameters1_0::default(),
                     state: actual_doc.clone(),
                     proof: vec![],
@@ -603,7 +608,7 @@ mod tests {
             log_entry: crate::log_entry::LogEntry::Spec1_0(
                 crate::log_entry::spec_1_0::LogEntry1_0 {
                     version_id: "1-abc".to_string(),
-                    version_time: Utc::now().fixed_offset(),
+                    version_time: ts(SystemTime::now()),
                     parameters: crate::parameters::spec_1_0::Parameters1_0::default(),
                     state: json!({}),
                     proof: vec![],
@@ -623,12 +628,11 @@ mod tests {
     async fn assert_ttl_produces_expiry(ttl: Option<u32>, expected_seconds: i64) {
         let mut state = create_single_entry_state(ttl).await;
         let _report = state.validate().unwrap();
-        let now = Utc::now().fixed_offset();
-        let diff = state.expires - now;
+        let now = SystemTime::now();
+        let diff = affinidi_time::unix_seconds(state.expires.0) - affinidi_time::unix_seconds(now);
         assert!(
-            diff.num_seconds() > (expected_seconds - 100) && diff.num_seconds() <= expected_seconds,
-            "Expected expiry ~{expected_seconds}s, got {}s",
-            diff.num_seconds()
+            diff > (expected_seconds - 100) && diff <= expected_seconds,
+            "Expected expiry ~{expected_seconds}s, got {diff}s"
         );
     }
 
@@ -692,7 +696,7 @@ mod tests {
         use crate::witness::{Witness, Witnesses};
         use affinidi_data_integrity::{DataIntegrityProof, SignOptions};
 
-        let base_time = (Utc::now() - Duration::seconds(1000)).fixed_offset();
+        let base_time = SystemTime::now() - Duration::from_secs(1000);
         let controller = generate_signing_key();
         let controller_mb = Multibase::new(controller.get_public_keymultibase().unwrap());
 
@@ -732,7 +736,7 @@ mod tests {
         // Entry 2: turn witnessing off (takes effect at entry 3).
         state
             .create_log_entry(
-                Some(base_time + Duration::seconds(1)),
+                Some(base_time + Duration::from_secs(1)),
                 &actual_doc,
                 &Parameters {
                     witness: Some(Arc::new(Witnesses::Empty {})),
@@ -746,7 +750,7 @@ mod tests {
         // Entry 3: no witness needed.
         state
             .create_log_entry(
-                Some(base_time + Duration::seconds(2)),
+                Some(base_time + Duration::from_secs(2)),
                 &actual_doc,
                 &Parameters::default(),
                 &controller,

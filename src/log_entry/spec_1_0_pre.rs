@@ -2,13 +2,13 @@
 //! This exists as there was a period of time where some LogEntries
 //! for version 1.0 may contain nulls instead of empty arrays
 
-use chrono::{DateTime, FixedOffset};
+use affinidi_time::Rfc3339Timestamp;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::{
     DIDWebVHError,
-    log_entry::{LogEntry, LogEntryCreate, format_version_time, impl_log_entry_common},
+    log_entry::{LogEntry, LogEntryCreate, impl_log_entry_common},
     parameters::{Parameters, spec_1_0_pre::Parameters1_0Pre},
 };
 
@@ -21,8 +21,7 @@ pub struct LogEntry1_0Pre {
     pub version_id: String,
 
     /// ISO 8601 date format
-    #[serde(serialize_with = "format_version_time")]
-    pub version_time: DateTime<FixedOffset>,
+    pub version_time: Rfc3339Timestamp,
 
     /// Parameters for this LogEntry
     pub parameters: Parameters1_0Pre,
@@ -40,7 +39,7 @@ impl_log_entry_common!(LogEntry1_0Pre);
 impl LogEntryCreate for LogEntry1_0Pre {
     fn create(
         _: String,
-        _: DateTime<FixedOffset>,
+        _: Rfc3339Timestamp,
         _: Parameters,
         _: Value,
     ) -> Result<LogEntry, DIDWebVHError> {

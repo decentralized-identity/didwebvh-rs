@@ -11,15 +11,16 @@ use crate::{
     witness::proofs::WitnessProofCollection,
 };
 use affinidi_data_integrity::{DataIntegrityProof, SignOptions};
-use chrono::{DateTime, FixedOffset, Utc};
+use affinidi_time::Rfc3339Timestamp;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use std::time::{SystemTime, UNIX_EPOCH};
 use std::{fmt, sync::Arc};
 use thiserror::Error;
 use tracing::debug;
 
 /// Hand-written `arbitrary::Arbitrary` impls for the log-entry types, whose
-/// foreign-typed fields (`chrono::DateTime`, `serde_json::Value`,
+/// foreign-typed fields (`Rfc3339Timestamp`, `serde_json::Value`,
 /// `DataIntegrityProof`) can't be derived through. Gated behind the
 /// `arbitrary` feature; see the `fuzz/` crate and issue #44.
 #[cfg(feature = "arbitrary")]
@@ -220,6 +221,89 @@ impl DIDWebVHError {
     }
 }
 
+/// The `versionTime` for a new log entry, in whole seconds as it is written.
+///
+/// The spec requires each entry's `versionTime` to be strictly later than the
+/// previous one's, and the log carries whole seconds. A caller-supplied time
+/// that is not later is refused here, rather than producing a log that fails
+/// validation once it is read back. With no time supplied, the entry is
+/// stamped now; if the previous entry already has this second (two entries
+/// written back to back, as deactivation does), this waits for the next one.
+async fn next_version_time(
+    requested: Option<SystemTime>,
+    previous: Option<SystemTime>,
+) -> Result<Rfc3339Timestamp, DIDWebVHError> {
+    let stamp = |time| {
+        Rfc3339Timestamp::from_system_time_secs(time)
+            .map_err(|e| DIDWebVHError::LogEntryError(format!("versionTime: {e}")))
+    };
+    let after_previous = |ts: &Rfc3339Timestamp| {
+        previous.is_none_or(|previous| {
+            affinidi_time::unix_seconds(ts.system_time()) > affinidi_time::unix_seconds(previous)
+        })
+    };
+
+    if let Some(requested) = requested {
+        let ts = stamp(requested)?;
+        if !after_previous(&ts) {
+            return Err(DIDWebVHError::LogEntryError(format!(
+                "versionTime ({ts}) must be later, in whole seconds, than the previous entry's"
+            )));
+        }
+        return Ok(ts);
+    }
+
+    let ts = stamp(affinidi_time::now())?;
+    if after_previous(&ts) {
+        return Ok(ts);
+    }
+    let next_second = previous
+        .map(|p| affinidi_time::unix_seconds(p) + 1)
+        .and_then(affinidi_time::from_unix_seconds)
+        .ok_or_else(|| DIDWebVHError::LogEntryError("versionTime out of range".to_string()))?;
+    wait_until(next_second).await?;
+    stamp(affinidi_time::now())
+}
+
+/// Sleep until `time`, which is at most about a second away.
+#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+async fn wait_until(time: SystemTime) -> Result<(), DIDWebVHError> {
+    if let Ok(wait) = time.duration_since(affinidi_time::now()) {
+        tokio::time::sleep(wait).await;
+    }
+    Ok(())
+}
+
+/// No timer is available here without a JavaScript runtime binding, so a
+/// second entry within the same second is refused instead of waited for.
+#[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
+#[allow(
+    clippy::unused_async,
+    reason = "keeps the signature of the native version, which awaits a timer"
+)]
+async fn wait_until(time: SystemTime) -> Result<(), DIDWebVHError> {
+    if time > affinidi_time::now() {
+        return Err(DIDWebVHError::LogEntryError(
+            "the previous log entry has this second's versionTime; create the next entry \
+             after the second has passed"
+                .to_string(),
+        ));
+    }
+    Ok(())
+}
+
+/// When a cached resolution expires. The Unix epoch (already expired) by
+/// default; serialized as RFC 3339, as before.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(transparent)]
+pub(crate) struct Expiry(#[serde(with = "affinidi_time::serde_rfc3339")] pub(crate) SystemTime);
+
+impl Default for Expiry {
+    fn default() -> Self {
+        Self(UNIX_EPOCH)
+    }
+}
+
 /// Information relating to a webvh DID
 #[derive(Debug, Default, Serialize, Deserialize)]
 pub struct DIDWebVHState {
@@ -236,7 +320,7 @@ pub struct DIDWebVHState {
     pub(crate) meta_last_ts: String,
 
     /// Timestamp for when this DID will expire and need to be reloaded
-    pub(crate) expires: DateTime<FixedOffset>,
+    pub(crate) expires: Expiry,
 
     /// Validated?
     pub(crate) validated: bool,
@@ -301,8 +385,8 @@ impl DIDWebVHState {
     }
 
     /// Returns the expiration timestamp for cached resolution.
-    pub fn expires(&self) -> DateTime<FixedOffset> {
-        self.expires
+    pub fn expires(&self) -> SystemTime {
+        self.expires.0
     }
 
     /// Returns whether this DID state has been validated.
@@ -388,12 +472,13 @@ impl DIDWebVHState {
     /// * `signing_key` — Any [`Signer`] implementation (e.g. `Secret`, HSM, KMS).
     pub async fn create_log_entry(
         &mut self,
-        version_time: Option<DateTime<FixedOffset>>,
+        version_time: Option<SystemTime>,
         document: &Value,
         parameters: &Parameters,
         signing_key: &dyn Signer,
     ) -> Result<&LogEntryState, DIDWebVHError> {
-        let now = Utc::now();
+        let previous_time = self.log_entries.last().map(|e| e.get_version_time());
+        let version_time = next_version_time(version_time, previous_time).await?;
         let last_log_entry = self.log_entries.last();
 
         // Ensure that the signing key is valid
@@ -431,7 +516,7 @@ impl DIDWebVHState {
 
             LogEntry::create(
                 last_log_entry.get_version_id().to_string(),
-                version_time.unwrap_or_else(|| now.fixed_offset()),
+                version_time.clone(),
                 // Only use the difference of the parameters
                 parameters.diff(&last_log_entry.validated_parameters)?,
                 document.clone(),
@@ -459,7 +544,7 @@ impl DIDWebVHState {
 
             let log_entry = LogEntry::create(
                 SCID_HOLDER.to_string(),
-                version_time.unwrap_or_else(|| now.fixed_offset()),
+                version_time.clone(),
                 // Only use the difference of the parameters
                 parameters,
                 document.clone(),
@@ -496,7 +581,7 @@ impl DIDWebVHState {
             // Increment the version-id
             let current_id = last_entry.get_version_number();
             new_entry.set_version_id(&[&(current_id + 1).to_string(), "-", &entry_hash].concat());
-            self.meta_last_ts = new_entry.get_version_time().to_string();
+            self.meta_last_ts = new_entry.get_version_time_string();
             new_params.validate(Some(&last_entry.validated_parameters))?
         } else {
             // First LogEntry
@@ -549,7 +634,7 @@ impl DIDWebVHState {
     pub fn get_specific_log_entry(
         &self,
         version_id: Option<&str>,
-        version_time: Option<DateTime<FixedOffset>>,
+        version_time: Option<SystemTime>,
         version_number: Option<u32>,
     ) -> Result<&LogEntryState, DIDWebVHError> {
         if let Some(version_id) = version_id {
@@ -587,7 +672,9 @@ impl DIDWebVHState {
                 return Ok(found);
             }
             return Err(DIDWebVHError::NotFound(format!(
-                "No matching log entry for versionTime={version_time}",
+                "No matching log entry for versionTime={}",
+                affinidi_time::format_rfc3339(version_time)
+                    .unwrap_or_else(|_| format!("{version_time:?}")),
             )));
         }
 
@@ -812,13 +899,18 @@ const _: () = {
 
 #[cfg(test)]
 mod tests {
+    #[allow(unused_imports)]
+    use std::time::{Duration, SystemTime};
+    #[allow(dead_code)]
+    fn ts(t: SystemTime) -> affinidi_time::Rfc3339Timestamp {
+        affinidi_time::Rfc3339Timestamp::from_system_time_secs(t).unwrap()
+    }
     use crate::{
         DIDWebVHError, DIDWebVHState, Multibase, Version,
         log_entry::LogEntry,
         log_entry_state::{LogEntryState, LogEntryValidationStatus},
         parameters::Parameters,
     };
-    use chrono::Utc;
     use serde_json::Value;
     use std::sync::Arc;
 
@@ -1025,7 +1117,7 @@ mod tests {
         let previous = LogEntryState {
             log_entry: LogEntry::create(
                 "1-abcdef1234567890".to_string(),
-                Utc::now().fixed_offset(),
+                ts(SystemTime::now()),
                 parameters.clone(),
                 did_doc(),
                 Version::V1_0,
@@ -1064,7 +1156,7 @@ mod tests {
         let previous = LogEntryState {
             log_entry: LogEntry::create(
                 "1-abcdef1234567890".to_string(),
-                Utc::now().fixed_offset(),
+                ts(SystemTime::now()),
                 parameters.clone(),
                 did_doc(),
                 Version::V1_0,
@@ -1152,7 +1244,7 @@ mod tests {
         let previous = LogEntryState {
             log_entry: LogEntry::create(
                 "1-abcdef1234567890".to_string(),
-                Utc::now().fixed_offset(),
+                ts(SystemTime::now()),
                 parameters.clone(),
                 did_doc(),
                 Version::V1_0,
@@ -1233,7 +1325,7 @@ mod tests {
             ..Default::default()
         };
         let mut didwebvh = DIDWebVHState::default();
-        let base_time = (Utc::now() - chrono::Duration::seconds(10)).fixed_offset();
+        let base_time = SystemTime::now() - Duration::from_secs(10);
         didwebvh
             .create_log_entry(Some(base_time), &state, &params1, &key_with_id)
             .await
@@ -1249,7 +1341,7 @@ mod tests {
         };
         let result = didwebvh
             .create_log_entry(
-                Some(base_time + chrono::Duration::seconds(1)),
+                Some(base_time + Duration::from_secs(1)),
                 &actual_doc,
                 &params2,
                 &key_with_id,
@@ -1276,7 +1368,7 @@ mod tests {
             ..Default::default()
         };
         let mut didwebvh = DIDWebVHState::default();
-        let base_time = (Utc::now() - chrono::Duration::seconds(10)).fixed_offset();
+        let base_time = SystemTime::now() - Duration::from_secs(10);
         didwebvh
             .create_log_entry(Some(base_time), &state, &params1, &key_with_id)
             .await
@@ -1292,7 +1384,7 @@ mod tests {
         };
         let result = didwebvh
             .create_log_entry(
-                Some(base_time + chrono::Duration::seconds(1)),
+                Some(base_time + Duration::from_secs(1)),
                 &actual_doc,
                 &params2,
                 &key_with_id,
@@ -1319,7 +1411,7 @@ mod tests {
             ..Default::default()
         };
         let mut didwebvh = DIDWebVHState::default();
-        let base_time = (Utc::now() - chrono::Duration::seconds(10)).fixed_offset();
+        let base_time = SystemTime::now() - Duration::from_secs(10);
         didwebvh
             .create_log_entry(Some(base_time), &state, &params, &key_with_id)
             .await
@@ -1334,7 +1426,7 @@ mod tests {
         };
         let result = didwebvh
             .create_log_entry(
-                Some(base_time + chrono::Duration::seconds(1)),
+                Some(base_time + Duration::from_secs(1)),
                 &actual_doc,
                 &params2,
                 &key_with_id,
@@ -1361,7 +1453,7 @@ mod tests {
             update_keys: Some(Arc::new(vec![Multibase::new(pk)])),
             ..Default::default()
         };
-        let custom_time = (Utc::now() - chrono::Duration::seconds(100)).fixed_offset();
+        let custom_time = SystemTime::now() - Duration::from_secs(100);
         let mut didwebvh = DIDWebVHState::default();
         let result = didwebvh
             .create_log_entry(Some(custom_time), &state, &params, &key_with_id)
@@ -1370,7 +1462,7 @@ mod tests {
         use crate::log_entry::LogEntryMethods;
         // Compare with seconds precision (versionTime is serialized with seconds only)
         let actual = didwebvh.log_entries[0].log_entry.get_version_time_string();
-        let expected = custom_time.to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+        let expected = affinidi_time::format_rfc3339_secs(custom_time).unwrap();
         assert_eq!(actual, expected);
     }
 
@@ -1391,7 +1483,7 @@ mod tests {
             update_keys: Some(Arc::new(vec![Multibase::new(pk.clone())])),
             ..Default::default()
         };
-        let base_time = (Utc::now() - chrono::Duration::seconds(100)).fixed_offset();
+        let base_time = SystemTime::now() - Duration::from_secs(100);
         let mut didwebvh = DIDWebVHState::default();
         didwebvh
             .create_log_entry(Some(base_time), &state, &params, &key_with_id)
@@ -1406,7 +1498,7 @@ mod tests {
         };
         didwebvh
             .create_log_entry(
-                Some(base_time + chrono::Duration::seconds(10)),
+                Some(base_time + Duration::from_secs(10)),
                 &actual_doc,
                 &params2,
                 &key_with_id,
@@ -1494,7 +1586,7 @@ mod tests {
     async fn test_get_specific_by_version_time_not_found() {
         let state = create_multi_entry_state().await;
         // Use a very old time before any entries
-        let old_time = (Utc::now() - chrono::Duration::days(365)).fixed_offset();
+        let old_time = SystemTime::now() - Duration::from_hours(24 * 365);
         let result = state.get_specific_log_entry(None, Some(old_time), None);
         match &result {
             Err(DIDWebVHError::NotFound(msg)) => {
@@ -1594,7 +1686,7 @@ mod tests {
         let previous = LogEntryState {
             log_entry: LogEntry::create(
                 "1-abcdef1234567890".to_string(),
-                Utc::now().fixed_offset(),
+                ts(SystemTime::now()),
                 parameters.clone(),
                 did_doc(),
                 Version::V1_0,

@@ -1,3 +1,5 @@
+#[allow(unused_imports)]
+use std::time::{Duration, SystemTime};
 // Test that a revoked DID is being handled correctly.
 //
 // Generates a DID programmatically, creates a few update entries, then
@@ -5,7 +7,6 @@
 // the resolved metadata reports `deactivated`.
 
 use affinidi_secrets_resolver::secrets::Secret;
-use chrono::{Duration, Utc};
 use didwebvh_rs::{DIDWebVHState, Multibase, parameters::Parameters};
 use serde_json::{Value, json};
 use std::sync::Arc;
@@ -41,7 +42,7 @@ fn did_doc_with_key(did: &str, key: &Secret) -> Value {
 /// each with strictly increasing versionTime. Returns the DIDWebVHState
 /// and the resolved DID string.
 async fn build_revoked_did() -> (DIDWebVHState, String) {
-    let base_time = (Utc::now() - Duration::seconds(100)).fixed_offset();
+    let base_time = SystemTime::now() - Duration::from_secs(100);
 
     // Entry 1: create the DID
     let key1 = generate_signing_key();
@@ -86,7 +87,7 @@ async fn build_revoked_did() -> (DIDWebVHState, String) {
     };
     state
         .create_log_entry(
-            Some(base_time + Duration::seconds(1)),
+            Some(base_time + Duration::from_secs(1)),
             &actual_doc,
             &params2,
             &key2,
@@ -104,7 +105,7 @@ async fn build_revoked_did() -> (DIDWebVHState, String) {
     };
     state
         .create_log_entry(
-            Some(base_time + Duration::seconds(2)),
+            Some(base_time + Duration::from_secs(2)),
             &actual_doc,
             &params3,
             &key3,
@@ -120,7 +121,7 @@ async fn build_revoked_did() -> (DIDWebVHState, String) {
     };
     state
         .create_log_entry(
-            Some(base_time + Duration::seconds(3)),
+            Some(base_time + Duration::from_secs(3)),
             &actual_doc,
             &params4,
             &key3,

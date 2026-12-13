@@ -4,7 +4,7 @@
 //! The leaf types (`Version`, `Multibase`, `Witness`, `Witnesses`,
 //! `Parameters`, `Parameters1_0`, `Parameters1_0Pre`) derive `Arbitrary`
 //! directly. The `LogEntry*` types can't: they carry fields whose types live
-//! in foreign crates (`chrono::DateTime`, `serde_json::Value`,
+//! in foreign crates (`affinidi_time::Rfc3339Timestamp`, `serde_json::Value`,
 //! `affinidi_data_integrity::DataIntegrityProof`), so the orphan rule forbids
 //! both `derive` and a blanket `impl Arbitrary for DateTime<…>`. Instead we
 //! implement `Arbitrary` for our own log-entry structs and build the foreign
@@ -26,7 +26,6 @@
 
 use affinidi_data_integrity::{DataIntegrityProof, crypto_suites::CryptoSuite};
 use arbitrary::{Arbitrary, Unstructured};
-use chrono::{DateTime, FixedOffset};
 use serde_json::{Map, Number, Value};
 
 use crate::log_entry::{LogEntry, spec_1_0::LogEntry1_0, spec_1_0_pre::LogEntry1_0Pre};
@@ -37,20 +36,39 @@ const JSON_MAX_DEPTH: u32 = 3;
 const JSON_MAX_WIDTH: usize = 4;
 /// Maximum number of proofs attached to a generated log entry.
 const MAX_PROOFS: usize = 3;
-/// One second short of year 10000 — the upper bound chrono can represent.
+/// One second short of year 10000, the last instant RFC 3339 can write.
 const MAX_EPOCH_SECS: i64 = 253_402_300_799;
+/// One day, the bound on a generated UTC offset.
+const DAY_SECS: i64 = 86_400;
 
-/// Build a `DateTime<FixedOffset>` from arbitrary bytes, bounded to chrono's
-/// representable range so construction never fails.
-fn arbitrary_datetime(u: &mut Unstructured) -> arbitrary::Result<DateTime<FixedOffset>> {
-    let secs = u.arbitrary::<i64>()?.rem_euclid(MAX_EPOCH_SECS);
-    // FixedOffset is valid in (-86_400, 86_400) seconds.
-    let offset_secs = (u.arbitrary::<i32>()? % 86_400).clamp(-86_399, 86_399);
-    let offset =
-        FixedOffset::east_opt(offset_secs).unwrap_or_else(|| FixedOffset::east_opt(0).unwrap());
-    let utc = DateTime::from_timestamp(secs, 0)
-        .unwrap_or_else(|| DateTime::from_timestamp(0, 0).unwrap());
-    Ok(utc.with_timezone(&offset))
+/// Build an RFC 3339 `versionTime` from arbitrary bytes: whole seconds, with
+/// an arbitrary UTC offset written as `Z` or `±hh:mm`, so the kept-as-received
+/// text is exercised in every form a log may carry. Bounded so construction
+/// never fails.
+fn arbitrary_datetime(u: &mut Unstructured) -> arbitrary::Result<affinidi_time::Rfc3339Timestamp> {
+    // Keep local time inside 0000..=9999 whatever the offset.
+    let secs = DAY_SECS
+        + u.arbitrary::<i64>()?
+            .rem_euclid(MAX_EPOCH_SECS - 2 * DAY_SECS);
+    let offset_mins = i64::from(u.arbitrary::<i16>()?) % (24 * 60);
+    let local = affinidi_time::from_unix_seconds(secs + offset_mins * 60)
+        .and_then(|t| affinidi_time::format_rfc3339_secs(t).ok())
+        .unwrap_or_else(|| "1970-01-01T00:00:00Z".to_string());
+    let text = if offset_mins == 0 {
+        local
+    } else {
+        let sign = if offset_mins < 0 { '-' } else { '+' };
+        let abs = offset_mins.unsigned_abs();
+        format!(
+            "{}{sign}{:02}:{:02}",
+            local.trim_end_matches('Z'),
+            abs / 60,
+            abs % 60
+        )
+    };
+    affinidi_time::Rfc3339Timestamp::parse(text)
+        .or_else(|_| affinidi_time::Rfc3339Timestamp::parse("1970-01-01T00:00:00Z"))
+        .map_err(|_| arbitrary::Error::IncorrectFormat)
 }
 
 /// A single JSON scalar (no recursion).

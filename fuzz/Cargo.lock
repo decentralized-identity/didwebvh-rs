@@ -115,6 +115,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "affinidi-time"
+version = "0.1.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "23c893d120ac438ee3d0239fcf80a1753a73fdec787f7dbe04952118760f80af"
+dependencies = [
+ "js-sys",
+ "serde",
+ "thiserror",
+ "time",
+]
+
+[[package]]
 name = "ahash"
 version = "0.8.15"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -473,16 +485,16 @@ dependencies = [
 
 [[package]]
 name = "didwebvh-rs"
-version = "0.9.1"
+version = "0.10.0"
 dependencies = [
  "affinidi-data-integrity",
  "affinidi-did-common",
  "affinidi-secrets-resolver",
+ "affinidi-time",
  "ahash",
  "arbitrary",
  "async-trait",
  "base58",
- "chrono",
  "getrandom 0.4.3",
  "percent-encoding",
  "serde",
@@ -491,6 +503,7 @@ dependencies = [
  "serde_with",
  "sha2",
  "thiserror",
+ "tokio",
  "tracing",
  "url",
 ]
