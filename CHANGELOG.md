@@ -2,6 +2,19 @@
 
 ## Unreleased
 
+### Release 0.10.1 — require affinidi-data-integrity 0.11
+
+#### Changed
+
+- Requires `affinidi-data-integrity` 0.11 (was `>=0.10.1, <0.12`). Its types
+  cross this crate's API (the prelude re-exports `Signer`, and log entries
+  carry `DataIntegrityProof`), so a lock that kept this crate on 0.10 beside a
+  caller on 0.11 (the Affinidi TDK 0.55 generation) built two copies and
+  failed to compile, as 0.8.5's ranges did before 0.8.6. A consumer that
+  requires 0.10.1 now pulls the 0.11 generation with it. Both lockfiles move
+  to it. No source change and no behaviour change.
+- README dependency snippets show 0.10.1 (they still showed 0.9.1).
+
 ### Release 0.10.0 — std time types; strictly increasing `versionTime` (breaking)
 
 Part of the coordinated removal of `chrono` (unmaintained, RUSTSEC-2026-0543)
