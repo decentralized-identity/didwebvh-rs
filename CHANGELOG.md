@@ -2,6 +2,59 @@
 
 ## Unreleased
 
+### Release 0.11.0 — experimental did:webvh v1.1 (breaking)
+
+#### Added
+
+- **`experimental-v1_1` feature: the draft did:webvh v1.1**
+  ([didwebvh#325](https://github.com/decentralized-identity/didwebvh/pull/325)).
+  It is off by default, and without it a `did:webvh:1.1` log is refused.
+  - Resolving and verifying v1.1 logs. There is no `updateKeys`. The first
+    entry's signers are bound into the SCID through the signing key
+    string. Later signers are authorized by hash in `nextKeyHashes`,
+    which `[]` stops. Every proof in a proof set is verified, and a key
+    signs at most once per entry. Used keys cannot be re-committed.
+    Once an entry has a post-quantum proof, every later entry needs one.
+    The suites are `eddsa-jcs-2022`, `mldsa44-jcs-2024` and
+    `mldsa65-jcs-2024`, each bound to its key type, and
+    `mldsa87-jcs-2024` is refused. ML-DSA multikeys must be base64url.
+    Witnesses may use the v1.1 suites.
+  - Upgrading v1.0 → v1.1, with or without v1.0 pre-rotation. The SCID
+    is kept, and downgrades are refused.
+  - Writing: `DIDWebVHState::create_log_entry_with_signers`,
+    `deactivate_with_signers`, `rotate_next_key_hashes` and
+    `upgrade_to_v1_1`; `UpdateDIDConfig` `additional_signing_key(..)` and
+    `method(..)`. `create_did` signs a v1.1 first entry with every
+    authorization key.
+  - `Version::V1_1`, `Version::is_supported()`,
+    `did_key::generate_did_key_canonical` and
+    `WitnessVerifyOptions::check_proof_shape_for(proof, version)`.
+  - CLI: a version choice when creating, an *Upgrade to v1.1* operation,
+    ML-DSA-44/65 key choices, and multi-key signing for v1.1 DIDs.
+  - The spec's SCID examples are tested (`tests/v1_1.rs`).
+
+#### Changed (breaking)
+
+- `Parameters` has two new public, computed fields, `used_key_hashes` and
+  `post_quantum_proof_seen`. A struct literal without `..Default::default()`
+  no longer compiles.
+- `LogEntry` has a new variant, `Spec1_1`, and `cli_update::UpdateOperation`
+  has `UpgradeToV1_1` (with the feature).
+- `create_log_entry` takes the version from `parameters.method`, or from
+  the previous entry when that is unset. It no longer resets it to v1.0.
+
+#### Fixed
+
+- **An unknown `method` was read as v1.0.** A log entry naming any
+  `method` other than a supported `did:webvh` version (or a non-string
+  `method`) is now refused.
+
+#### Dependencies
+
+- `affinidi-secrets-resolver` ≥ 0.7.3 (`Secret::get_public_multikey`,
+  `get_public_multikey_hash`) and `affinidi-encoding` ≥ 0.2.2
+  (base64url ML-DSA multikeys).
+
 ### Release 0.10.0 — std time types; strictly increasing `versionTime` (breaking)
 
 Part of the coordinated removal of `chrono` (unmaintained, RUSTSEC-2026-0543)

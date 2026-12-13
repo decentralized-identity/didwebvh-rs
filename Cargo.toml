@@ -1,6 +1,6 @@
 [package]
 name = "didwebvh-rs"
-version = "0.10.0"
+version = "0.11.0"
 description = "Implementation of the did:webvh method in Rust"
 repository = "https://github.com/decentralized-identity/didwebvh-rs"
 edition = "2024"
@@ -50,12 +50,25 @@ experimental-pqc = [
   "affinidi-data-integrity/post-quantum",
   "affinidi-secrets-resolver/post-quantum",
 ]
+# did:webvh v1.1 (DRAFT — decentralized-identity/didwebvh PR #325, unmerged).
+# Accepts and creates `did:webvh:1.1` logs: no `updateKeys`, signing keys bound
+# into the SCID and authorized by `nextKeyHashes`, ML-DSA-44/65 proofs
+# (base64url multikeys) for log entries and witnesses, the post-quantum
+# ratchet, and the 1.0 -> 1.1 upgrade. Without it, a log that declares
+# `did:webvh:1.1` is rejected as unsupported. Independent of
+# `experimental-pqc`: enabling this does NOT widen what 1.0 entries accept.
+experimental-v1_1 = [
+  "affinidi-data-integrity/post-quantum",
+  "affinidi-secrets-resolver/post-quantum",
+]
 
 [dependencies]
 affinidi-data-integrity = { version = ">=0.10.1, <0.11" }
 affinidi-did-common = ">=0.6, <0.7"
 affinidi-time = "0.1"
-affinidi-secrets-resolver = ">=0.7, <0.8"
+affinidi-secrets-resolver = ">=0.7.3, <0.8"
+# Canonical (W3C) multikey encodings: base64url for ML-DSA, base58btc otherwise.
+affinidi-encoding = ">=0.2.2, <0.3"
 
 ahash = { version = "0.8", features = ["serde"] }
 arbitrary = { version = "1", features = ["derive"], optional = true }
@@ -188,3 +201,12 @@ harness = false
 name = "did_benchmarks_nightly"
 required-features = ["nightly"]
 
+
+# TEMPORARY (development only, do not release): build against the unreleased
+# affinidi-encoding 0.2.2 / affinidi-secrets-resolver 0.7.3 (base64url ML-DSA
+# multikeys) from affinidi/affinidi-tdk-rs#1245. Remove once those versions
+# are on crates.io.
+[patch.crates-io]
+affinidi-encoding = { git = "https://github.com/affinidi/affinidi-tdk-rs", branch = "feat/multikey-base64url" }
+affinidi-secrets-resolver = { git = "https://github.com/affinidi/affinidi-tdk-rs", branch = "feat/multikey-base64url" }
+affinidi-crypto = { git = "https://github.com/affinidi/affinidi-tdk-rs", branch = "feat/multikey-base64url" }

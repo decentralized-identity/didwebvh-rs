@@ -25,18 +25,40 @@ use crate::DIDWebVHError;
 /// fallback can be removed.
 pub fn generate_did_key(key_type: KeyType) -> Result<(String, Secret), DIDWebVHError> {
     match key_type {
-        #[cfg(feature = "experimental-pqc")]
+        #[cfg(any(feature = "experimental-pqc", feature = "experimental-v1_1"))]
         KeyType::MlDsa44 => Ok(did_key_from_secret(Secret::generate_ml_dsa_44(None, None))),
-        #[cfg(feature = "experimental-pqc")]
+        #[cfg(any(feature = "experimental-pqc", feature = "experimental-v1_1"))]
         KeyType::MlDsa65 => Ok(did_key_from_secret(Secret::generate_ml_dsa_65(None, None))),
-        #[cfg(feature = "experimental-pqc")]
+        #[cfg(any(feature = "experimental-pqc", feature = "experimental-v1_1"))]
         KeyType::MlDsa87 => Ok(did_key_from_secret(Secret::generate_ml_dsa_87(None, None))),
-        #[cfg(feature = "experimental-pqc")]
+        #[cfg(any(feature = "experimental-pqc", feature = "experimental-v1_1"))]
         KeyType::SlhDsaSha2_128s => Ok(did_key_from_secret(Secret::generate_slh_dsa_sha2_128s(
             None,
         ))),
         _ => generate_did_key_via_did_common(key_type),
     }
+}
+
+/// Generate a fresh `did:key` whose multikey is in the encoding its key
+/// type requires — base64url (`u…`) for ML-DSA, as the W3C Quantum-Resistant
+/// Cryptosuites draft and did:webvh v1.1 require, base58btc (`z…`) otherwise
+/// — and return `(did, secret)` with `secret.id` set to `did:key:{mk}#{mk}`.
+///
+/// Use this for did:webvh v1.1 signing and witness keys. For classical key
+/// types it is the same as [`generate_did_key`]; for ML-DSA it differs only
+/// in the encoding ([`generate_did_key`] keeps base58btc, which did:webvh
+/// v1.0 logs built with `experimental-pqc` already use).
+///
+/// The `nextKeyHashes` value for the key is
+/// `secret.get_public_multikey_hash()`.
+pub fn generate_did_key_canonical(key_type: KeyType) -> Result<(String, Secret), DIDWebVHError> {
+    let (_, mut secret) = generate_did_key(key_type)?;
+    let mk = secret
+        .get_public_multikey()
+        .map_err(|e| DIDWebVHError::DIDError(format!("multikey encoding failed: {e}")))?;
+    let did = format!("did:key:{mk}");
+    secret.id = format!("{did}#{mk}");
+    Ok((did, secret))
 }
 
 /// Classical suites (Ed25519, X25519, P-256/384, secp256k1): delegate to
@@ -65,7 +87,7 @@ fn generate_did_key_via_did_common(key_type: KeyType) -> Result<(String, Secret)
 /// need to build the `did:key:{mb}` URI and set `secret.id` to the full
 /// `did:key:{mb}#{mb}` verification-method URL so the `Signer` impl works
 /// straight away.
-#[cfg(feature = "experimental-pqc")]
+#[cfg(any(feature = "experimental-pqc", feature = "experimental-v1_1"))]
 fn did_key_from_secret(mut secret: Secret) -> (String, Secret) {
     let mb = secret
         .get_public_keymultibase()

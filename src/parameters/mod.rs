@@ -8,15 +8,18 @@
 //! - CommonParameterSpec: A generic common representation of the latest Parameter specification
 
 use crate::{
-    DIDWebVHError, Multibase, Version, parameters::spec_1_0::Parameters1_0, witness::Witnesses,
+    DIDWebVHError, Multibase, Version, key_auth, parameters::spec_1_0::Parameters1_0,
+    witness::Witnesses,
 };
 use affinidi_secrets_resolver::secrets::Secret;
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeSet;
 use std::sync::Arc;
 use tracing::debug;
 
 pub(crate) mod spec_1_0;
 pub(crate) mod spec_1_0_pre;
+pub(crate) mod spec_1_1;
 
 /// Parameters for WebVH DIDs
 #[derive(Clone, Default, Debug, Serialize, Deserialize)]
@@ -83,6 +86,22 @@ pub struct Parameters {
     #[serde(skip)]
     #[cfg_attr(feature = "arbitrary", arbitrary(default))]
     pub active_witness: Option<Arc<Witnesses>>,
+
+    /// `nextKeyHashes`-format hashes of the DID's *used keys* up to and
+    /// including this entry: every key that has signed an entry's proof and,
+    /// for a DID upgraded from v1.0, every key in a v1.0 `updateKeys`. A
+    /// v1.1 `nextKeyHashes` may never contain one. Populated during
+    /// validation, only when built with `experimental-v1_1`.
+    #[serde(skip)]
+    #[cfg_attr(feature = "arbitrary", arbitrary(default))]
+    pub used_key_hashes: Arc<BTreeSet<String>>,
+
+    /// Has this or an earlier entry had a proof using a post-quantum
+    /// cryptosuite? From then on, every v1.1 entry must have one. Populated
+    /// during validation, only when built with `experimental-v1_1`.
+    #[serde(skip)]
+    #[cfg_attr(feature = "arbitrary", arbitrary(default))]
+    pub post_quantum_proof_seen: bool,
 }
 
 fn method_from_version<S>(data: &Option<Version>, serializer: S) -> Result<S::Ok, S::Error>
@@ -155,6 +174,23 @@ impl Parameters {
             diff.portable = self.portable;
         }
 
+        // did:webvh v1.1 has no updateKeys and no pre-rotation mode.
+        let v1_1 = self
+            .method
+            .or(old_params.method)
+            .unwrap_or_default()
+            .is_v1_1_or_later();
+        if v1_1 {
+            if self.update_keys.is_some() {
+                return Err(DIDWebVHError::parameter(
+                    "updateKeys",
+                    "is not used in did:webvh:1.1 (keys are authorized by nextKeyHashes); \
+                     clear it",
+                ));
+            }
+            return self.diff_v1_1_tail(old_params, diff);
+        }
+
         // updateKeys may have changed
         debug!(
             "new_params.update_keys: {:#?} :: previous.update_keys: {:#?}",
@@ -218,6 +254,30 @@ impl Parameters {
             }
         }
 
+        Ok(diff)
+    }
+
+    /// The rest of [`Self::diff`] for a did:webvh v1.1 entry: no
+    /// `updateKeys`, and none of v1.0's pre-rotation rules (deactivation is
+    /// allowed whatever `nextKeyHashes` holds).
+    fn diff_v1_1_tail(
+        &self,
+        old_params: &Parameters,
+        mut diff: Parameters,
+    ) -> Result<Parameters, DIDWebVHError> {
+        diff.next_key_hashes = Self::diff_tri_state(
+            &old_params.next_key_hashes,
+            &self.next_key_hashes,
+            "nextKeyHashes",
+        )?;
+        diff.witness = Self::diff_witness(&old_params.witness, &self.witness)?;
+        diff.watchers = Self::diff_tri_state(&old_params.watchers, &self.watchers, "watchers")?;
+        if self.deactivated.is_some() && self.deactivated != old_params.deactivated {
+            diff.deactivated = self.deactivated;
+        }
+        if self.ttl.is_some() && self.ttl != old_params.ttl {
+            diff.ttl = self.ttl;
+        }
         Ok(diff)
     }
 
@@ -336,135 +396,166 @@ impl Parameters {
             }
         }
 
-        // Validate and process nextKeyHashes
-        match &self.next_key_hashes {
-            None => {
-                // If absent, but is in pre-rotation state. This is an error
-                if new_parameters.pre_rotation_active {
-                    return Err(DIDWebVHError::ParametersError(
-                        "nextKeyHashes cannot be absent when pre-rotation is active".to_string(),
-                    ));
-                }
-            }
-            Some(next_key_hashes) => {
-                if next_key_hashes.is_empty() {
-                    // If None, turn off key rotation
-                    new_parameters.next_key_hashes = None;
-                    new_parameters.pre_rotation_active = false; // If None, pre-rotation is not active
-                } else {
-                    new_parameters.next_key_hashes = Some(next_key_hashes.clone());
-                    new_parameters.pre_rotation_active = true; // If Value, pre-rotation is active
-                }
-            }
+        // The version this entry is processed under: its own `method`, else
+        // the previous entry's. A downgrade is rejected ("A change to a
+        // lower version than currently active MUST be rejected").
+        let previous_method = previous.map(|p| p.method.unwrap_or_default());
+        let method = self.method.or(previous_method).unwrap_or_default();
+        method.ensure_supported()?;
+        if let Some(previous_method) = previous_method
+            && method.as_f32() < previous_method.as_f32()
+        {
+            return Err(DIDWebVHError::ParametersError(format!(
+                "method cannot change from {previous_method} to the lower version {method}"
+            )));
+        }
+        new_parameters.method = Some(method);
+        if let Some(previous) = previous {
+            new_parameters.used_key_hashes = previous.used_key_hashes.clone();
+            new_parameters.post_quantum_proof_seen = previous.post_quantum_proof_seen;
         }
 
-        // Validate and update UpdateKeys.
-        //
-        // `active_update_keys` is a forward-looking field: it is the set of keys that
-        // will authorize the NEXT log entry. For a given entry N, its proof must be
-        // authorized by `previous.active_update_keys`, EXCEPT when N was pre-committed
-        // by N-1's `nextKeyHashes` — in that case N's own `active_update_keys`
-        // self-authorize (see `LogEntry::verify_log_entry`). Both the read and write
-        // paths consult `previous.pre_rotation_active` to pick the right rule.
-        if let Some(previous) = previous {
-            match &self.update_keys {
+        if method.is_v1_1_or_later() {
+            self.validate_keys_v1_1(previous, &mut new_parameters)?;
+        } else {
+            // Validate and process nextKeyHashes
+            match &self.next_key_hashes {
                 None => {
-                    // If absent, keep current updateKeys.
-                    // But when the *previous* entry committed nextKeyHashes, this
-                    // entry MUST present updateKeys that hash into that set.
-                    // Allowing absence here would let an attacker who compromised
-                    // an old update key sign this entry with it (the pre-rotation
-                    // branch in verify_log_entry self-authorises against
-                    // `parameters.active_update_keys`, which would inherit the old
-                    // keys unchanged) — defeating pre-rotation entirely.
-                    if pre_rotation_previous_value {
+                    // If absent, but is in pre-rotation state. This is an error
+                    if new_parameters.pre_rotation_active {
                         return Err(DIDWebVHError::ParametersError(
-                            "updateKeys must be provided when previous entry committed nextKeyHashes (pre-rotation active)"
+                            "nextKeyHashes cannot be absent when pre-rotation is active"
                                 .to_string(),
                         ));
                     }
-                    new_parameters.active_update_keys = previous.active_update_keys.clone();
                 }
-                Some(update_keys) => {
-                    if update_keys.is_empty() {
-                        if pre_rotation_previous_value {
-                            return Err(DIDWebVHError::ParametersError(
-                                "updateKeys must not be empty when previous entry committed nextKeyHashes (pre-rotation active)"
-                                    .to_string(),
-                            ));
-                        }
-                        // If empty, turn off updateKeys
-                        new_parameters.update_keys = Some(Arc::new(Vec::new()));
-                        new_parameters.active_update_keys = previous.active_update_keys.clone();
-                    } else if !new_parameters.pre_rotation_active && pre_rotation_previous_value {
-                        // Key pre-rotation has been turned off by this entry.
-                        // didwebvh 1.0 §Pre-Rotation Key Hash Generation and
-                        // Verification: "If there is an active set of
-                        // nextKeyHashes at the time, the pre-rotation
-                        // requirements remain in effect for the DID Log entry" —
-                        // so this entry's updateKeys must still hash into the
-                        // previous entry's nextKeyHashes. Only the *next* entry
-                        // uses the non-pre-rotation rules.
-                        Self::validate_pre_rotation_keys(&previous.next_key_hashes, update_keys)?;
-                        new_parameters.update_keys = Some(update_keys.clone());
-                        new_parameters.active_update_keys = update_keys.clone();
-                    } else if pre_rotation_previous_value {
-                        // Key pre-rotation was already active coming into this
-                        // entry, and stays active: updateKeys must be part of the
-                        // previous nextKeyHashes.
-                        //
-                        // Gated on the PREVIOUS entry's state, not this one's.
-                        // didwebvh 1.0 verification algorithm step 7 defines the
-                        // trigger as "Key Pre-Rotation is active (the previously
-                        // active nextKeyHashes is non-empty)", and the update
-                        // algorithm step 7 likewise checks "the array of
-                        // nextKeyHashes parameter from the previous DID log
-                        // entry". Reading this entry's own `pre_rotation_active`
-                        // instead made the activating entry below unsatisfiable.
-                        Self::validate_pre_rotation_keys(&previous.next_key_hashes, update_keys)?;
-                        new_parameters.active_update_keys = update_keys.clone();
-                    } else if new_parameters.pre_rotation_active {
-                        // This entry ACTIVATES pre-rotation: it commits
-                        // nextKeyHashes while the previous entry committed none.
-                        // Per didwebvh 1.0 §Key Pre-Rotation a controller "MAY
-                        // include the parameter nextKeyHashes with a non-empty
-                        // list in ANY DID log entry to activate the pre-rotation
-                        // feature", and the commitment binds the *next* entry, so
-                        // there is nothing for these updateKeys to hash into.
-                        // Plain-rotation rules apply to the entry itself.
-                        //
-                        // `update_keys` is deliberately left unset on the
-                        // validated parameters, as in the already-active arm
-                        // above: pre-rotation is in force from here, and an entry
-                        // published while it is active must restate updateKeys
-                        // explicitly rather than inherit them (§parameters,
-                        // nextKeyHashes). Leaving the field unset is what makes
-                        // `diff()` emit updateKeys on the next entry instead of
-                        // eliding an unchanged-looking value.
-                        new_parameters.active_update_keys = update_keys.clone();
+                Some(next_key_hashes) => {
+                    if next_key_hashes.is_empty() {
+                        // If None, turn off key rotation
+                        new_parameters.next_key_hashes = None;
+                        new_parameters.pre_rotation_active = false; // If None, pre-rotation is not active
                     } else {
-                        // No Key pre-rotation is active
-                        new_parameters.update_keys = Some(update_keys.clone());
-                        new_parameters.active_update_keys = update_keys.clone();
+                        new_parameters.next_key_hashes = Some(next_key_hashes.clone());
+                        new_parameters.pre_rotation_active = true; // If Value, pre-rotation is active
                     }
                 }
             }
-        } else {
-            // First Log Entry checks
-            if let Some(update_keys) = &self.update_keys {
-                if update_keys.is_empty() {
+
+            // Validate and update UpdateKeys.
+            //
+            // `active_update_keys` is a forward-looking field: it is the set of keys that
+            // will authorize the NEXT log entry. For a given entry N, its proof must be
+            // authorized by `previous.active_update_keys`, EXCEPT when N was pre-committed
+            // by N-1's `nextKeyHashes` — in that case N's own `active_update_keys`
+            // self-authorize (see `LogEntry::verify_log_entry`). Both the read and write
+            // paths consult `previous.pre_rotation_active` to pick the right rule.
+            if let Some(previous) = previous {
+                match &self.update_keys {
+                    None => {
+                        // If absent, keep current updateKeys.
+                        // But when the *previous* entry committed nextKeyHashes, this
+                        // entry MUST present updateKeys that hash into that set.
+                        // Allowing absence here would let an attacker who compromised
+                        // an old update key sign this entry with it (the pre-rotation
+                        // branch in verify_log_entry self-authorises against
+                        // `parameters.active_update_keys`, which would inherit the old
+                        // keys unchanged) — defeating pre-rotation entirely.
+                        if pre_rotation_previous_value {
+                            return Err(DIDWebVHError::ParametersError(
+                            "updateKeys must be provided when previous entry committed nextKeyHashes (pre-rotation active)"
+                                .to_string(),
+                        ));
+                        }
+                        new_parameters.active_update_keys = previous.active_update_keys.clone();
+                    }
+                    Some(update_keys) => {
+                        if update_keys.is_empty() {
+                            if pre_rotation_previous_value {
+                                return Err(DIDWebVHError::ParametersError(
+                                "updateKeys must not be empty when previous entry committed nextKeyHashes (pre-rotation active)"
+                                    .to_string(),
+                            ));
+                            }
+                            // If empty, turn off updateKeys
+                            new_parameters.update_keys = Some(Arc::new(Vec::new()));
+                            new_parameters.active_update_keys = previous.active_update_keys.clone();
+                        } else if !new_parameters.pre_rotation_active && pre_rotation_previous_value
+                        {
+                            // Key pre-rotation has been turned off by this entry.
+                            // didwebvh 1.0 §Pre-Rotation Key Hash Generation and
+                            // Verification: "If there is an active set of
+                            // nextKeyHashes at the time, the pre-rotation
+                            // requirements remain in effect for the DID Log entry" —
+                            // so this entry's updateKeys must still hash into the
+                            // previous entry's nextKeyHashes. Only the *next* entry
+                            // uses the non-pre-rotation rules.
+                            Self::validate_pre_rotation_keys(
+                                &previous.next_key_hashes,
+                                update_keys,
+                            )?;
+                            new_parameters.update_keys = Some(update_keys.clone());
+                            new_parameters.active_update_keys = update_keys.clone();
+                        } else if pre_rotation_previous_value {
+                            // Key pre-rotation was already active coming into this
+                            // entry, and stays active: updateKeys must be part of the
+                            // previous nextKeyHashes.
+                            //
+                            // Gated on the PREVIOUS entry's state, not this one's.
+                            // didwebvh 1.0 verification algorithm step 7 defines the
+                            // trigger as "Key Pre-Rotation is active (the previously
+                            // active nextKeyHashes is non-empty)", and the update
+                            // algorithm step 7 likewise checks "the array of
+                            // nextKeyHashes parameter from the previous DID log
+                            // entry". Reading this entry's own `pre_rotation_active`
+                            // instead made the activating entry below unsatisfiable.
+                            Self::validate_pre_rotation_keys(
+                                &previous.next_key_hashes,
+                                update_keys,
+                            )?;
+                            new_parameters.active_update_keys = update_keys.clone();
+                        } else if new_parameters.pre_rotation_active {
+                            // This entry ACTIVATES pre-rotation: it commits
+                            // nextKeyHashes while the previous entry committed none.
+                            // Per didwebvh 1.0 §Key Pre-Rotation a controller "MAY
+                            // include the parameter nextKeyHashes with a non-empty
+                            // list in ANY DID log entry to activate the pre-rotation
+                            // feature", and the commitment binds the *next* entry, so
+                            // there is nothing for these updateKeys to hash into.
+                            // Plain-rotation rules apply to the entry itself.
+                            //
+                            // `update_keys` is deliberately left unset on the
+                            // validated parameters, as in the already-active arm
+                            // above: pre-rotation is in force from here, and an entry
+                            // published while it is active must restate updateKeys
+                            // explicitly rather than inherit them (§parameters,
+                            // nextKeyHashes). Leaving the field unset is what makes
+                            // `diff()` emit updateKeys on the next entry instead of
+                            // eliding an unchanged-looking value.
+                            new_parameters.active_update_keys = update_keys.clone();
+                        } else {
+                            // No Key pre-rotation is active
+                            new_parameters.update_keys = Some(update_keys.clone());
+                            new_parameters.active_update_keys = update_keys.clone();
+                        }
+                    }
+                }
+            } else {
+                // First Log Entry checks
+                if let Some(update_keys) = &self.update_keys {
+                    if update_keys.is_empty() {
+                        return Err(DIDWebVHError::ParametersError(
+                            "updateKeys cannot be empty".to_string(),
+                        ));
+                    }
+                    new_parameters.update_keys = Some(update_keys.clone());
+                    new_parameters.active_update_keys = update_keys.clone();
+                } else {
                     return Err(DIDWebVHError::ParametersError(
-                        "updateKeys cannot be empty".to_string(),
+                        "updateKeys must be provided on first Log Entry".to_string(),
                     ));
                 }
-                new_parameters.update_keys = Some(update_keys.clone());
-                new_parameters.active_update_keys = update_keys.clone();
-            } else {
-                return Err(DIDWebVHError::ParametersError(
-                    "updateKeys must be provided on first Log Entry".to_string(),
-                ));
             }
-        }
+        } // end v1.0 key rules
 
         // Check Portability
         if let Some(portable) = self.portable {
@@ -527,6 +618,17 @@ impl Parameters {
             }
         }
 
+        // v1.1: a witness `id` is the did:key of a key type v1.1 permits,
+        // in that key type's one multikey encoding.
+        if method.is_v1_1_or_later()
+            && let Some(witnesses) = &self.witness
+            && let Some(nodes) = witnesses.witnesses()
+        {
+            for w in nodes {
+                Self::validate_witness_key_v1_1(w.id.as_str())?;
+            }
+        }
+
         // Validate Watchers
         if let Some(previous) = previous {
             match &self.watchers {
@@ -584,6 +686,154 @@ impl Parameters {
         debug!("Parameters successfully validated");
         debug!("Validated Parameters: {new_parameters:#?}");
         Ok(new_parameters)
+    }
+
+    /// The did:webvh v1.1 key rules for an entry's parameters (§Authorized
+    /// Keys, §Upgrading from v1.0 to v1.1):
+    ///
+    /// - `updateKeys` is not allowed;
+    /// - the first entry must set `nextKeyHashes` (its own signing keys are
+    ///   bound into the SCID, checked when its proofs are verified);
+    /// - a later entry may omit `nextKeyHashes`, and the previous value stays
+    ///   in effect; `[]` stops further updates;
+    /// - the entry that upgrades a v1.0 DID that was not using pre-rotation
+    ///   must set a non-empty `nextKeyHashes`, or no key could sign again.
+    ///
+    /// The checks that need the entry's signing keys (authorization, used
+    /// keys, the post-quantum ratchet) run in [`Self::record_proof_keys`] and
+    /// when the proofs are verified.
+    fn validate_keys_v1_1(
+        &self,
+        previous: Option<&Parameters>,
+        new_parameters: &mut Parameters,
+    ) -> Result<(), DIDWebVHError> {
+        if self.update_keys.is_some() {
+            return Err(DIDWebVHError::ParametersError(
+                "updateKeys must not be included in a did:webvh:1.1 Log Entry".to_string(),
+            ));
+        }
+        new_parameters.update_keys = None;
+        new_parameters.active_update_keys = Arc::new(Vec::new());
+        new_parameters.pre_rotation_active = false;
+
+        let Some(previous) = previous else {
+            let Some(next_key_hashes) = &self.next_key_hashes else {
+                return Err(DIDWebVHError::ParametersError(
+                    "nextKeyHashes must be provided on the first did:webvh:1.1 Log Entry"
+                        .to_string(),
+                ));
+            };
+            new_parameters.next_key_hashes = Some(next_key_hashes.clone());
+            return Ok(());
+        };
+
+        let upgrading = !previous.method.unwrap_or_default().is_v1_1_or_later();
+        let needs_new_hashes = upgrading && !previous.pre_rotation_active;
+        match &self.next_key_hashes {
+            Some(next_key_hashes) => {
+                if needs_new_hashes && next_key_hashes.is_empty() {
+                    return Err(DIDWebVHError::ParametersError(
+                        "the entry upgrading a DID to did:webvh:1.1 must set a non-empty \
+                         nextKeyHashes when v1.0 pre-rotation was not active"
+                            .to_string(),
+                    ));
+                }
+                new_parameters.next_key_hashes = Some(next_key_hashes.clone());
+            }
+            None => {
+                if needs_new_hashes {
+                    return Err(DIDWebVHError::ParametersError(
+                        "the entry upgrading a DID to did:webvh:1.1 must set nextKeyHashes \
+                         when v1.0 pre-rotation was not active"
+                            .to_string(),
+                    ));
+                }
+                // Carried forward from `previous` at the top of `validate`.
+            }
+        }
+        Ok(())
+    }
+
+    /// A v1.1 witness `id`: a did:key (or bare multikey) whose key type v1.1
+    /// permits (Ed25519, ML-DSA-44, ML-DSA-65), in its canonical encoding.
+    fn validate_witness_key_v1_1(id: &str) -> Result<(), DIDWebVHError> {
+        let multikey = id.strip_prefix("did:key:").unwrap_or(id);
+        let key =
+            key_auth::ProofKey::from_verification_method(&format!("did:key:{multikey}#{multikey}"))
+                .map_err(|e| DIDWebVHError::parameter("witness", format!("witness ({id}): {e}")))?;
+        if key_auth::v1_1_suite_for_key(key.key_type).is_none() {
+            return Err(DIDWebVHError::parameter(
+                "witness",
+                format!(
+                    "witness ({id}) is a {:?} key, which did:webvh:1.1 does not permit",
+                    key.key_type
+                ),
+            ));
+        }
+        key.require_canonical()
+            .map_err(|e| DIDWebVHError::parameter("witness", format!("witness ({id}): {e}")))
+    }
+
+    /// Records the keys that signed an entry and enforces the v1.1 rules that
+    /// depend on them. Call on the entry's *validated* parameters (`self`,
+    /// from [`Self::validate`]), with the entry's own parameters as written
+    /// (`entry`), the canonical multikeys of its signing keys, and whether
+    /// any of its proofs uses a post-quantum cryptosuite.
+    ///
+    /// - The signing keys become used keys, as does every key in a v1.0
+    ///   entry's `updateKeys` (§Upgrading: "Every key in the updateKeys of
+    ///   any v1.0 entry is a used key").
+    /// - A v1.1 entry that sets `nextKeyHashes` may not include the hash of a
+    ///   used key — including one that signs this entry.
+    /// - Once an entry has had a post-quantum proof, every later v1.1 entry
+    ///   must have one.
+    ///
+    /// A no-op without the `experimental-v1_1` feature: no v1.1 entry can be
+    /// processed then, and v1.0 processing is left exactly as it was.
+    pub(crate) fn record_proof_keys(
+        &mut self,
+        entry: &Parameters,
+        signing_keys: &[String],
+        has_post_quantum_proof: bool,
+    ) -> Result<(), DIDWebVHError> {
+        if !cfg!(feature = "experimental-v1_1") {
+            return Ok(());
+        }
+        let v1_1 = self.method.unwrap_or_default().is_v1_1_or_later();
+
+        let mut used = (*self.used_key_hashes).clone();
+        for key in signing_keys {
+            used.insert(key_auth::key_hash(key));
+        }
+        if !v1_1 && let Some(update_keys) = &entry.update_keys {
+            for key in update_keys.iter() {
+                used.insert(key_auth::key_hash(&key_auth::canonical_or_raw(
+                    key.as_str(),
+                )));
+            }
+        }
+
+        if v1_1
+            && let Some(next_key_hashes) = &entry.next_key_hashes
+            && let Some(reused) = next_key_hashes.iter().find(|h| used.contains(h.as_str()))
+        {
+            return Err(DIDWebVHError::ValidationError(format!(
+                "nextKeyHashes contains {reused}, the hash of a key that has already been \
+                 used (signed an entry, or was listed in a v1.0 updateKeys); a used key \
+                 cannot be committed again"
+            )));
+        }
+
+        if v1_1 && self.post_quantum_proof_seen && !has_post_quantum_proof {
+            return Err(DIDWebVHError::ValidationError(
+                "an earlier entry had a post-quantum proof, so this entry must have at least \
+                 one proof using a post-quantum cryptosuite"
+                    .to_string(),
+            ));
+        }
+        self.post_quantum_proof_seen |= has_post_quantum_proof;
+        self.used_key_hashes = Arc::new(used);
+        Ok(())
     }
 
     /// When pre-rotation is enabled, check that each updateKey was defined in the previous
@@ -723,6 +973,8 @@ impl ParametersBuilder {
             ttl: self.ttl,
             active_update_keys: Arc::new(Vec::new()), // Will be set during validation
             active_witness: None,                     // Will be set during validation
+            used_key_hashes: Arc::default(),
+            post_quantum_proof_seen: false,
         }
     }
 }

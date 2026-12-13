@@ -36,10 +36,11 @@
  */
 
 use crate::{
-    DIDWebVHError, Multibase, Secret,
+    DIDWebVHError, Multibase, Secret, Version,
     cli_common::{
         map_io, map_key_err, prompt_confirm, prompt_create_key, prompt_keys,
-        prompt_next_key_hashes, prompt_watchers, prompt_witnesses,
+        prompt_next_key_hashes, prompt_watchers, prompt_witnesses, public_multikey,
+        public_multikey_hash,
     },
     create::{CreateDIDConfig, create_did},
     log_entry::LogEntry,
@@ -194,6 +195,10 @@ pub struct VerificationMethodInput {
 pub struct InteractiveCreateConfig {
     /// Pre-set address (URL or DID format). `None` = prompt.
     pub(crate) address: Option<String>,
+    /// did:webvh version to create. `None` = `did:webvh:1.0`, or — when the
+    /// authorization keys are prompted for and `experimental-v1_1` is on —
+    /// ask.
+    pub(crate) method: Option<Version>,
     /// Pre-set authorization keys. Empty = prompt + generate.
     pub(crate) authorization_keys: Vec<Secret>,
     /// Pre-configured verification methods. Empty = prompt + generate.
@@ -238,6 +243,7 @@ impl InteractiveCreateConfig {
 #[derive(Default)]
 pub struct InteractiveCreateConfigBuilder {
     address: Option<String>,
+    method: Option<Version>,
     authorization_keys: Vec<Secret>,
     verification_methods: Vec<VerificationMethodInput>,
     services: Option<Vec<Value>>,
@@ -254,6 +260,16 @@ pub struct InteractiveCreateConfigBuilder {
 }
 
 impl InteractiveCreateConfigBuilder {
+    /// Create a DID of this did:webvh version. Skips the version prompt.
+    ///
+    /// [`Version::V1_1`] (feature `experimental-v1_1`) has no `updateKeys`:
+    /// the authorization keys all sign the first entry and are bound into
+    /// the SCID, and the next keys (required) authorize later updates.
+    pub fn method(mut self, method: Version) -> Self {
+        self.method = Some(method);
+        self
+    }
+
     /// Set the address (URL or DID format). Skips address prompt.
     pub fn address(mut self, address: impl Into<String>) -> Self {
         self.address = Some(address.into());
@@ -409,6 +425,7 @@ impl InteractiveCreateConfigBuilder {
     pub fn build(self) -> InteractiveCreateConfig {
         InteractiveCreateConfig {
             address: self.address,
+            method: self.method,
             authorization_keys: self.authorization_keys,
             verification_methods: self.verification_methods,
             services: self.services,
@@ -537,19 +554,27 @@ pub async fn interactive_create_did(
         style(&webvh_did).color256(141)
     );
 
+    // ── Step 1b: did:webvh version ──
+    // Asked only in an interactive run (no preset keys): a caller that
+    // presets the keys and not the version gets did:webvh:1.0, as before.
+    let method = match config.method {
+        Some(m) => m,
+        None if config.authorization_keys.is_empty() => prompt_method()?,
+        None => Version::V1_0,
+    };
+    method.ensure_supported()?;
+    let v1_1 = method.is_v1_1_or_later();
+
     // ── Step 2: Resolve authorization keys ──
     let auth_keys = if config.authorization_keys.is_empty() {
-        prompt_authorization_keys(&webvh_did)?
+        prompt_authorization_keys(&webvh_did, v1_1)?
     } else {
         config.authorization_keys
     };
 
     println!("{}", style("Authorizing Keys:").color256(69));
     for k in &auth_keys {
-        println!(
-            "\t{}",
-            style(k.get_public_keymultibase().map_err(map_key_err)?).color256(141)
-        );
+        println!("\t{}", style(public_multikey(k, v1_1)?).color256(141));
     }
     println!();
 
@@ -609,18 +634,20 @@ pub async fn interactive_create_did(
     );
 
     // ── Step 4: Build Parameters ──
-    let mut parameters = Parameters::default();
+    let mut parameters = Parameters {
+        method: Some(method),
+        ..Default::default()
+    };
 
-    // Update keys from auth keys
-    let update_keys: Vec<Multibase> = auth_keys
-        .iter()
-        .map(|k| {
-            k.get_public_keymultibase()
-                .map(Multibase::new)
-                .map_err(map_key_err)
-        })
-        .collect::<Result<_, _>>()?;
-    parameters.update_keys = Some(Arc::new(update_keys));
+    // v1.0: the authorization keys are the updateKeys. v1.1 has none: the
+    // keys sign the first entry and are bound into the SCID.
+    if !v1_1 {
+        let update_keys: Vec<Multibase> = auth_keys
+            .iter()
+            .map(|k| public_multikey(k, false).map(Multibase::new))
+            .collect::<Result<_, _>>()?;
+        parameters.update_keys = Some(Arc::new(update_keys));
+    }
 
     // Portable
     let portable = match config.portable {
@@ -636,16 +663,19 @@ pub async fn interactive_create_did(
         Some(keys) => {
             let hashes = keys
                 .iter()
-                .map(|k| {
-                    k.get_public_keymultibase_hash()
-                        .map(Multibase::new)
-                        .map_err(map_key_err)
-                })
+                .map(|k| public_multikey_hash(k, v1_1).map(Multibase::new))
                 .collect::<Result<Vec<_>, _>>()?;
             (hashes, keys)
         }
-        None => prompt_next_key_hashes()?,
+        None => prompt_next_key_hashes(v1_1)?,
     };
+    if v1_1 && next_key_hashes.is_empty() {
+        return Err(DIDWebVHError::ParametersError(
+            "a did:webvh:1.1 DID needs at least one next key: without one it could \
+             never be updated"
+                .to_string(),
+        ));
+    }
     if !next_key_hashes.is_empty() {
         parameters.next_key_hashes = Some(Arc::new(next_key_hashes));
     }
@@ -653,7 +683,7 @@ pub async fn interactive_create_did(
     // Witnesses
     let (witnesses_config, witness_secrets) = match config.witnesses {
         Some(w) => (w, config.witness_secrets),
-        None => prompt_witnesses()?,
+        None => prompt_witnesses(v1_1)?,
     };
     if matches!(&witnesses_config, Witnesses::Value { .. }) {
         parameters.witness = Some(Arc::new(witnesses_config));
@@ -919,17 +949,21 @@ fn prompt_address() -> Result<String, DIDWebVHError> {
     }
 }
 
-fn prompt_authorization_keys(webvh_did: &str) -> Result<Vec<Secret>, DIDWebVHError> {
+fn prompt_authorization_keys(webvh_did: &str, v1_1: bool) -> Result<Vec<Secret>, DIDWebVHError> {
     println!(
         "{}",
         style("Authorization keys control who can update this DID.").color256(69)
     );
     println!(
         "\t{}",
-        style(
+        style(if v1_1 {
+            "did:webvh v1.1: every key here signs the first log entry and is bound \
+             into the DID's SCID. Later updates are signed by the next keys you \
+             commit to below."
+        } else {
             "These keys are published as the DID's updateKeys. Anyone with a valid \
              authorization key can create new log entries (updates) for this DID."
-        )
+        })
         .color256(69)
     );
     println!(
@@ -943,7 +977,29 @@ fn prompt_authorization_keys(webvh_did: &str) -> Result<Vec<Secret>, DIDWebVHErr
         style(webvh_did).color256(141),
     );
 
-    prompt_keys()
+    prompt_keys(v1_1)
+}
+
+/// Which did:webvh version to create. Only asked when `experimental-v1_1`
+/// is on; otherwise did:webvh:1.0.
+fn prompt_method() -> Result<Version, DIDWebVHError> {
+    if !Version::V1_1.is_supported() {
+        return Ok(Version::V1_0);
+    }
+    let selection = Select::with_theme(&ColorfulTheme::default())
+        .with_prompt("did:webvh version")
+        .items([
+            "did:webvh:1.0 (current specification)",
+            "did:webvh:1.1 (DRAFT: post-quantum keys, SCID-bound creators; experimental)",
+        ])
+        .default(0)
+        .interact()
+        .map_err(map_io)?;
+    Ok(if selection == 1 {
+        Version::V1_1
+    } else {
+        Version::V1_0
+    })
 }
 
 fn prompt_controller() -> Result<Option<String>, DIDWebVHError> {

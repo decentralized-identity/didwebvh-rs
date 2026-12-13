@@ -305,16 +305,35 @@ pub async fn create_did<A: Signer, W: Signer>(
 
     // Create the log entry
     let mut didwebvh = DIDWebVHState::default();
-    let signing_key = config.authorization_keys.first().ok_or_else(|| {
-        DIDWebVHError::LogEntryError("At least one authorization key is required".to_string())
-    })?;
+    if config.authorization_keys.is_empty() {
+        return Err(DIDWebVHError::LogEntryError(
+            "At least one authorization key is required".to_string(),
+        ));
+    }
+    // A did:webvh v1.1 first entry is signed by every authorization key —
+    // they are bound into the SCID. A v1.0 entry is signed by the first; the
+    // others only need to be listed in `updateKeys`.
+    let signing_keys: Vec<&dyn Signer> = if config
+        .parameters
+        .method
+        .unwrap_or_default()
+        .is_v1_1_or_later()
+    {
+        config
+            .authorization_keys
+            .iter()
+            .map(|k| k as &dyn Signer)
+            .collect()
+    } else {
+        vec![&config.authorization_keys[0] as &dyn Signer]
+    };
 
     let log_entry_state = didwebvh
-        .create_log_entry(
+        .create_log_entry_with_signers(
             config.version_time,
             &config.did_document,
             &config.parameters,
-            signing_key,
+            &signing_keys,
         )
         .await?;
 

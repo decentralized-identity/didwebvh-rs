@@ -9,7 +9,6 @@
 
 use std::sync::Arc;
 
-use affinidi_data_integrity::DataIntegrityProof;
 use didwebvh_rs::{
     DIDWebVHState, Multibase, did_key::generate_did_key, log_entry::LogEntry,
     parameters::Parameters, prelude::KeyType,
@@ -70,8 +69,14 @@ async fn default_build_refuses_pqc_log_entry_proofs() {
 
 /// A witness proof naming a PQC suite does not parse in a default build, so
 /// no `WitnessVerifyOptions` can admit it.
+///
+/// `experimental-v1_1` compiles the ML-DSA suites in (did:webvh v1.1 permits
+/// them), so there the suites parse; that build's refusal of PQC proofs on
+/// v1.0 entries is checked in `tests/v1_1.rs`.
+#[cfg(not(feature = "experimental-v1_1"))]
 #[test]
 fn default_build_refuses_pqc_witness_proofs() {
+    use affinidi_data_integrity::DataIntegrityProof;
     let proof = |suite: &str| {
         json!({
             "type": "DataIntegrityProof",

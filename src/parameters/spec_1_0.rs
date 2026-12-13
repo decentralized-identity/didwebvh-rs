@@ -108,6 +108,8 @@ impl From<Parameters1_0> for Parameters {
             watchers: value.watchers.clone(),
             active_update_keys: Arc::new(Vec::new()), // This will be set during validation
             active_witness: None,                     // This will be set during validation
+            used_key_hashes: Arc::default(),
+            post_quantum_proof_seen: false,
         }
     }
 }
@@ -399,6 +401,8 @@ mod tests {
         let previous = Parameters {
             witness: None,
             active_witness: None,
+            used_key_hashes: Arc::default(),
+            post_quantum_proof_seen: false,
             ..first_entry_params()
         };
         let current = Parameters {
@@ -415,6 +419,8 @@ mod tests {
         let previous = Parameters {
             witness: Some(sample_witnesses()),
             active_witness: Some(sample_witnesses()),
+            used_key_hashes: Arc::default(),
+            post_quantum_proof_seen: false,
             ..first_entry_params()
         };
         let current = Parameters {
@@ -433,6 +439,8 @@ mod tests {
         let previous = Parameters {
             witness: Some(sample_witnesses()),
             active_witness: Some(sample_witnesses()),
+            used_key_hashes: Arc::default(),
+            post_quantum_proof_seen: false,
             ..first_entry_params()
         };
         let current = Parameters {
@@ -452,6 +460,8 @@ mod tests {
         let previous = Parameters {
             witness: Some(sample_witnesses()),
             active_witness: Some(sample_witnesses()),
+            used_key_hashes: Arc::default(),
+            post_quantum_proof_seen: false,
             ..first_entry_params()
         };
         let current = Parameters {
@@ -469,6 +479,8 @@ mod tests {
         let previous = Parameters {
             witness: None,
             active_witness: None,
+            used_key_hashes: Arc::default(),
+            post_quantum_proof_seen: false,
             ..first_entry_params()
         };
         let current = Parameters {

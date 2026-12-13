@@ -108,7 +108,7 @@ impl WitnessProofCollection {
                     // check it. Verify the signature here against the
                     // versionId the proof actually covers before counting
                     // it toward the threshold.
-                    enforce_witness_proof_shape(proof, options)?;
+                    enforce_witness_proof_shape(proof, options, log_entry.get_webvh_version())?;
                     proof
                         .verify_with_public_key(
                             &json!({ "versionId": &**proof_version_id }),
@@ -250,6 +250,8 @@ mod tests {
             }),
             validated_parameters: Parameters {
                 active_witness: None,
+                used_key_hashes: Arc::default(),
+                post_quantum_proof_seen: false,
                 ..Default::default()
             },
             validation_status: LogEntryValidationStatus::Ok,
@@ -282,6 +284,8 @@ mod tests {
             }),
             validated_parameters: Parameters {
                 active_witness: Some(Arc::new(witnesses)),
+                used_key_hashes: Arc::default(),
+                post_quantum_proof_seen: false,
                 ..Default::default()
             },
             validation_status: LogEntryValidationStatus::Ok,

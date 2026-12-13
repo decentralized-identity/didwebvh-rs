@@ -32,7 +32,7 @@ pub struct LogEntry1_0 {
     pub proof: Vec<affinidi_data_integrity::DataIntegrityProof>,
 }
 
-impl_log_entry_common!(LogEntry1_0);
+impl_log_entry_common!(LogEntry1_0, crate::Version::V1_0);
 
 impl LogEntryCreate for LogEntry1_0 {
     fn create(

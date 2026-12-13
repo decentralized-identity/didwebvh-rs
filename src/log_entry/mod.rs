@@ -3,7 +3,7 @@
  */
 use crate::{
     DIDWebVHError, Version,
-    log_entry::{spec_1_0::LogEntry1_0, spec_1_0_pre::LogEntry1_0Pre},
+    log_entry::{spec_1_0::LogEntry1_0, spec_1_0_pre::LogEntry1_0Pre, spec_1_1::LogEntry1_1},
     parameters::Parameters,
     witness::Witnesses,
 };
@@ -23,6 +23,7 @@ use tracing::debug;
 pub mod read;
 pub mod spec_1_0;
 pub mod spec_1_0_pre;
+pub mod spec_1_1;
 
 /// Encodes a SHA-256 digest as a multihash byte array.
 /// Multihash format: [hash_function_code, digest_length, ...digest_bytes]
@@ -83,18 +84,29 @@ pub trait PublicKey {
 pub(crate) fn enforce_witness_proof_shape(
     proof: &DataIntegrityProof,
     options: &crate::witness::WitnessVerifyOptions,
+    version: Version,
 ) -> Result<(), DIDWebVHError> {
-    if !options.suite_is_allowed(proof.cryptosuite) {
+    // did:webvh v1.1 permits eddsa-jcs-2022, mldsa44-jcs-2024 and
+    // mldsa65-jcs-2024 for witness proofs; v1.0 only eddsa-jcs-2022. Either
+    // way the caller may widen the set via `WitnessVerifyOptions`.
+    let v1_1 = version.is_v1_1_or_later();
+    let spec_allows = v1_1 && crate::key_auth::is_v1_1_suite(proof.cryptosuite);
+    if !spec_allows && !options.suite_is_allowed(proof.cryptosuite) {
         return Err(DIDWebVHError::WitnessProofError(format!(
-            "witness proof uses cryptosuite {:?}, but the didwebvh 1.0 spec \
-             requires eddsa-jcs-2022 (add to WitnessVerifyOptions::extra_allowed_suites \
-             to accept non-spec suites explicitly)",
-            proof.cryptosuite
+            "witness proof uses cryptosuite {:?}, but the {version} spec does not permit it \
+             ({}) — add to WitnessVerifyOptions::extra_allowed_suites to accept non-spec \
+             suites explicitly",
+            proof.cryptosuite,
+            if v1_1 {
+                "eddsa-jcs-2022, mldsa44-jcs-2024 or mldsa65-jcs-2024"
+            } else {
+                "eddsa-jcs-2022 only"
+            },
         )));
     }
     if proof.proof_purpose != "assertionMethod" {
         return Err(DIDWebVHError::WitnessProofError(format!(
-            "witness proof has proofPurpose '{}', but the didwebvh 1.0 spec \
+            "witness proof has proofPurpose '{}', but the didwebvh spec \
              requires 'assertionMethod'",
             proof.proof_purpose
         )));
@@ -113,6 +125,13 @@ pub(crate) fn enforce_witness_proof_shape(
                 proof.cryptosuite, key.key_type, proof.verification_method
             ))
         })?;
+    // v1.1: the did:key URL names the same key in body and fragment, in the
+    // key type's one multikey encoding (§Key Types and Encodings).
+    if v1_1 {
+        crate::key_auth::ProofKey::from_proof(proof)
+            .and_then(|k| k.require_canonical())
+            .map_err(|e| DIDWebVHError::WitnessProofError(format!("witness proof: {e}")))?;
+    }
     Ok(())
 }
 
@@ -184,6 +203,10 @@ pub enum LogEntry {
 
     /// Interim 1.0 spec where nulls were used instead of empty arrays and objects
     Spec1_0Pre(LogEntry1_0Pre),
+
+    /// did:webvh v1.1 (draft). Only produced with the `experimental-v1_1`
+    /// feature: without it `did:webvh:1.1` does not parse.
+    Spec1_1(LogEntry1_1),
 }
 
 /// Common accessors shared by all log entry versions.
@@ -269,7 +292,7 @@ pub fn parse_version_id_fields(version_id: &str) -> Result<(u32, String), DIDWeb
 /// The struct must have fields: `version_id`, `version_time`, `parameters`, `state`, `proof`.
 /// The parameters type must implement `Into<Parameters>` and `Clone`.
 macro_rules! impl_log_entry_common {
-    ($type:ty) => {
+    ($type:ty, $version:expr) => {
         impl $type {
             /// Calculates a Log Entry hash
             pub fn generate_log_entry_hash(&self) -> Result<String, DIDWebVHError> {
@@ -292,7 +315,7 @@ macro_rules! impl_log_entry_common {
                 options: &crate::witness::WitnessVerifyOptions,
             ) -> Result<bool, DIDWebVHError> {
                 use crate::log_entry::PublicKey;
-                crate::log_entry::enforce_witness_proof_shape(witness_proof, options)?;
+                crate::log_entry::enforce_witness_proof_shape(witness_proof, options, $version)?;
                 witness_proof
                     .verify_with_public_key(
                         &serde_json::json!({"versionId": &self.version_id}),
@@ -399,19 +422,27 @@ impl LogEntry {
             DIDWebVHError::LogEntryError(format!("Couldn't deserialize LogEntry. Reason: {e}"))
         })?;
 
-        // Step 2: Detect method version
-        let version = if let Some(parameters) = values.get("parameters") {
-            if let Some(method) = parameters.get("method") {
-                if let Some(method) = method.as_str() {
-                    Version::try_from(method).unwrap_or(version.unwrap_or_default())
-                } else {
-                    version.unwrap_or_default()
-                }
-            } else {
-                version.unwrap_or_default()
+        // Step 2: Detect method version.
+        //
+        // An entry that sets `method` is processed under that version; one
+        // that omits it inherits the previous entry's (`version`). A `method`
+        // this build does not recognise is an error, never a silent fallback:
+        // "unrecognised values are rejected and never silently downgraded"
+        // (didwebvh §Verification examples). Falling back would also let a
+        // build without `experimental-v1_1` process a `did:webvh:1.1` entry
+        // under the 1.0 rules.
+        let version = match values.get("parameters").and_then(|p| p.get("method")) {
+            None => version.unwrap_or_default(),
+            Some(Value::String(method)) => Version::try_from(method.as_str()).map_err(|e| {
+                DIDWebVHError::LogEntryError(format!(
+                    "Unsupported parameters.method ({method}): {e}"
+                ))
+            })?,
+            Some(other) => {
+                return Err(DIDWebVHError::LogEntryError(format!(
+                    "parameters.method must be a string, got {other}"
+                )));
             }
-        } else {
-            version.unwrap_or_default()
         };
 
         // Step 3: Deserialize using the LogEntry method version
@@ -468,10 +499,34 @@ impl LogEntry {
                     ))
                 }
             }
+            Version::V1_1 => {
+                version.ensure_supported()?;
+                Self::reject_update_keys(&values)?;
+                Ok(LogEntry::Spec1_1(
+                    serde_json::from_value::<LogEntry1_1>(values).map_err(|e| {
+                        DIDWebVHError::LogEntryError(format!("Failed to parse LogEntry: {e}"))
+                    })?,
+                ))
+            }
             _ => Err(DIDWebVHError::LogEntryError(format!(
                 "Version ({version}) is not supported!"
             ))),
         }
+    }
+
+    /// "A log entry processed under v1.1 MUST NOT include `updateKeys`."
+    /// `Parameters1_1` has no such field, so without this check serde would
+    /// silently drop it.
+    fn reject_update_keys(values: &Value) -> Result<(), DIDWebVHError> {
+        if values
+            .get("parameters")
+            .is_some_and(|p| p.get("updateKeys").is_some())
+        {
+            return Err(DIDWebVHError::LogEntryError(
+                "updateKeys must not appear in a did:webvh:1.1 log entry".to_string(),
+            ));
+        }
+        Ok(())
     }
 
     /// Get the WebVH Specification version for this LogEntry
@@ -479,6 +534,7 @@ impl LogEntry {
         match self {
             LogEntry::Spec1_0(_) => Version::V1_0,
             LogEntry::Spec1_0Pre(_) => Version::V1_0Pre,
+            LogEntry::Spec1_1(_) => Version::V1_1,
         }
     }
 
@@ -498,6 +554,18 @@ impl LogEntry {
                 .map_err(|e| {
                     DIDWebVHError::LogEntryError(format!("Failed to parse LogEntry: {e}"))
                 }),
+            Version::V1_1 => {
+                version.ensure_supported()?;
+                let values: Value = serde_json::from_str(input).map_err(|e| {
+                    DIDWebVHError::LogEntryError(format!("Failed to parse LogEntry: {e}"))
+                })?;
+                Self::reject_update_keys(&values)?;
+                serde_json::from_value::<LogEntry1_1>(values)
+                    .map(LogEntry::Spec1_1)
+                    .map_err(|e| {
+                        DIDWebVHError::LogEntryError(format!("Failed to parse LogEntry: {e}"))
+                    })
+            }
         }
     }
 
@@ -570,7 +638,7 @@ impl LogEntry {
         witness_proof: &DataIntegrityProof,
         options: &crate::witness::WitnessVerifyOptions,
     ) -> Result<bool, DIDWebVHError> {
-        enforce_witness_proof_shape(witness_proof, options)?;
+        enforce_witness_proof_shape(witness_proof, options, self.get_webvh_version())?;
         // Verify the Data Integrity Proof against the Signing Document
         witness_proof
             .verify_with_public_key(
@@ -592,6 +660,7 @@ impl LogEntry {
         match self {
             LogEntry::Spec1_0(log_entry) => parse_version_id_fields(&log_entry.version_id),
             LogEntry::Spec1_0Pre(log_entry) => parse_version_id_fields(&log_entry.version_id),
+            LogEntry::Spec1_1(log_entry) => parse_version_id_fields(&log_entry.version_id),
         }
     }
 
@@ -613,6 +682,10 @@ impl LogEntry {
             Version::V1_0Pre => Err(DIDWebVHError::LogEntryError(
                 "WebVH Version must be 1.0 or higher".to_string(),
             )),
+            Version::V1_1 => {
+                webvh_version.ensure_supported()?;
+                LogEntry1_1::create(version_id, version_time, parameters, state)
+            }
         }
     }
 }
@@ -622,6 +695,7 @@ impl LogEntryMethods for LogEntry {
         match self {
             LogEntry::Spec1_0(log_entry) => log_entry.get_version_time_string(),
             LogEntry::Spec1_0Pre(log_entry) => log_entry.get_version_time_string(),
+            LogEntry::Spec1_1(log_entry) => log_entry.get_version_time_string(),
         }
     }
 
@@ -629,6 +703,7 @@ impl LogEntryMethods for LogEntry {
         match self {
             LogEntry::Spec1_0(log_entry) => log_entry.get_version_id(),
             LogEntry::Spec1_0Pre(log_entry) => log_entry.get_version_id(),
+            LogEntry::Spec1_1(log_entry) => log_entry.get_version_id(),
         }
     }
 
@@ -640,6 +715,9 @@ impl LogEntryMethods for LogEntry {
             LogEntry::Spec1_0Pre(log_entry) => {
                 log_entry.set_version_id(version_id);
             }
+            LogEntry::Spec1_1(log_entry) => {
+                log_entry.set_version_id(version_id);
+            }
         }
     }
 
@@ -647,6 +725,7 @@ impl LogEntryMethods for LogEntry {
         match self {
             LogEntry::Spec1_0(log_entry) => log_entry.get_parameters(),
             LogEntry::Spec1_0Pre(log_entry) => log_entry.get_parameters(),
+            LogEntry::Spec1_1(log_entry) => log_entry.get_parameters(),
         }
     }
 
@@ -654,6 +733,7 @@ impl LogEntryMethods for LogEntry {
         match self {
             LogEntry::Spec1_0(log_entry) => log_entry.add_proof(proof),
             LogEntry::Spec1_0Pre(log_entry) => log_entry.add_proof(proof),
+            LogEntry::Spec1_1(log_entry) => log_entry.add_proof(proof),
         }
     }
 
@@ -661,6 +741,7 @@ impl LogEntryMethods for LogEntry {
         match self {
             LogEntry::Spec1_0(log_entry) => log_entry.get_proofs(),
             LogEntry::Spec1_0Pre(log_entry) => log_entry.get_proofs(),
+            LogEntry::Spec1_1(log_entry) => log_entry.get_proofs(),
         }
     }
 
@@ -668,6 +749,7 @@ impl LogEntryMethods for LogEntry {
         match self {
             LogEntry::Spec1_0(log_entry) => log_entry.clear_proofs(),
             LogEntry::Spec1_0Pre(log_entry) => log_entry.clear_proofs(),
+            LogEntry::Spec1_1(log_entry) => log_entry.clear_proofs(),
         }
     }
 
@@ -675,6 +757,7 @@ impl LogEntryMethods for LogEntry {
         match self {
             LogEntry::Spec1_0(log_entry) => log_entry.get_scid(),
             LogEntry::Spec1_0Pre(log_entry) => log_entry.get_scid(),
+            LogEntry::Spec1_1(log_entry) => log_entry.get_scid(),
         }
     }
 
@@ -682,6 +765,7 @@ impl LogEntryMethods for LogEntry {
         match self {
             LogEntry::Spec1_0(log_entry) => log_entry.get_version_time(),
             LogEntry::Spec1_0Pre(log_entry) => log_entry.get_version_time(),
+            LogEntry::Spec1_1(log_entry) => log_entry.get_version_time(),
         }
     }
 
@@ -689,6 +773,7 @@ impl LogEntryMethods for LogEntry {
         match self {
             LogEntry::Spec1_0(log_entry) => log_entry.get_state(),
             LogEntry::Spec1_0Pre(log_entry) => log_entry.get_state(),
+            LogEntry::Spec1_1(log_entry) => log_entry.get_state(),
         }
     }
 
@@ -696,6 +781,7 @@ impl LogEntryMethods for LogEntry {
         match self {
             LogEntry::Spec1_0(log_entry) => log_entry.get_did_document(),
             LogEntry::Spec1_0Pre(log_entry) => log_entry.get_did_document(),
+            LogEntry::Spec1_1(log_entry) => log_entry.get_did_document(),
         }
     }
 }
