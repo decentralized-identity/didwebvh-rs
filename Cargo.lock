@@ -142,6 +142,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "affinidi-time"
+version = "0.1.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "aff4469c64828f8878e6d42f601d01cbbe5a5d65237ac90fccc9b1417c9ee218"
+dependencies = [
+ "js-sys",
+ "serde",
+ "thiserror 2.0.21",
+ "time",
+]
+
+[[package]]
 name = "ahash"
 version = "0.7.9"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1496,18 +1508,18 @@ dependencies = [
 
 [[package]]
 name = "didwebvh-rs"
-version = "0.9.1"
+version = "0.10.0"
 dependencies = [
  "affinidi-data-integrity",
  "affinidi-did-common",
  "affinidi-secrets-resolver",
+ "affinidi-time",
  "ahash 0.8.15",
  "anyhow",
  "arbitrary",
  "async-trait",
  "base58",
  "byte-unit",
- "chrono",
  "clap",
  "console",
  "criterion",

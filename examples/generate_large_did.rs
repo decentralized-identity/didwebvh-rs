@@ -19,13 +19,14 @@
     clippy::cast_lossless
 )]
 
+use std::time::Duration;
+
 #[path = "common/suite.rs"]
 mod suite;
 
 use affinidi_secrets_resolver::{SecretsResolver, SimpleSecretsResolver, secrets::Secret};
 use anyhow::{Result, anyhow};
 use byte_unit::{Byte, UnitType};
-use chrono::{Duration as ChronoDuration, FixedOffset, Utc};
 use clap::Parser;
 use console::style;
 use didwebvh_rs::{
@@ -97,8 +98,8 @@ pub async fn main() -> Result<()> {
 
     // Estimate entries needed (we'll keep going until we hit target size)
     // Use a base time far enough in the past to accommodate many entries
-    let estimated_entries = (target_bytes / 800).max(1500) as i64;
-    let base_time = (Utc::now() - ChronoDuration::seconds(estimated_entries + 10)).fixed_offset();
+    let estimated_entries = (target_bytes / 800).max(1500);
+    let base_time = SystemTime::now() - Duration::from_secs(estimated_entries + 10);
 
     // === Generate initial DID ===
     let gen_start = SystemTime::now();
@@ -138,7 +139,7 @@ pub async fn main() -> Result<()> {
 
     while current_size < target_bytes {
         entry_count += 1;
-        let version_time = base_time + ChronoDuration::seconds(i64::from(entry_count));
+        let version_time = base_time + Duration::from_secs(u64::from(entry_count));
 
         let (new_next_keys, ()) = create_update_entry(
             &mut didwebvh,
@@ -338,7 +339,7 @@ async fn create_update_entry(
     num_services: usize,
     count: u32,
     args: &Args,
-    version_time: chrono::DateTime<FixedOffset>,
+    version_time: SystemTime,
 ) -> Result<(Vec<Secret>, ())> {
     let old_entry = didwebvh
         .log_entries()

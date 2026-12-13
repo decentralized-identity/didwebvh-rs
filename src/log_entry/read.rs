@@ -12,7 +12,6 @@ use crate::{
     parameters::Parameters,
 };
 use affinidi_data_integrity::VerifyOptions;
-use chrono::Utc;
 use std::{
     fs::File,
     io::{self, BufRead},
@@ -390,7 +389,7 @@ impl LogEntry {
 
     /// Verifies everything is ok with the versionTime LogEntry field
     fn verify_version_time(&self, previous: Option<&LogEntry>) -> Result<(), DIDWebVHError> {
-        if self.get_version_time() > Utc::now() {
+        if self.get_version_time() > affinidi_time::now() {
             return Err(DIDWebVHError::ValidationError(format!(
                 "versionTime ({}) cannot be in the future",
                 self.get_version_time_string()
@@ -475,6 +474,12 @@ impl LogEntry {
 
 #[cfg(test)]
 mod tests {
+    #[allow(unused_imports)]
+    use std::time::{Duration, SystemTime};
+    #[allow(dead_code)]
+    fn ts(t: SystemTime) -> affinidi_time::Rfc3339Timestamp {
+        affinidi_time::Rfc3339Timestamp::from_system_time_secs(t).unwrap()
+    }
     use std::sync::Arc;
 
     use crate::DIDWebVHError;
@@ -484,7 +489,6 @@ mod tests {
     use crate::parameters::Parameters;
     use crate::parameters::spec_1_0::Parameters1_0;
     use affinidi_data_integrity::{DataIntegrityProof, crypto_suites::CryptoSuite};
-    use chrono::{Duration, Utc};
     use serde_json::json;
 
     /// Helper to create a minimal Spec1_0 LogEntry with a given DID document state.
@@ -494,7 +498,7 @@ mod tests {
     fn make_log_entry(state: serde_json::Value) -> LogEntry {
         LogEntry::Spec1_0(LogEntry1_0 {
             version_id: "1-abc123".to_string(),
-            version_time: Utc::now().fixed_offset(),
+            version_time: ts(SystemTime::now()),
             parameters: Parameters1_0::default(),
             state,
             proof: vec![],
@@ -517,10 +521,10 @@ mod tests {
     /// Uses a fixed versionId of "1-abc123", a default DID document state with a
     /// valid id field, default parameters, and an empty proof list. Useful for tests
     /// that focus on versionTime ordering without needing valid cryptographic proofs.
-    fn make_log_entry_with_time(time: chrono::DateTime<chrono::FixedOffset>) -> LogEntry {
+    fn make_log_entry_with_time(time: SystemTime) -> LogEntry {
         LogEntry::Spec1_0(LogEntry1_0 {
             version_id: "1-abc123".to_string(),
-            version_time: time,
+            version_time: ts(time),
             parameters: Parameters1_0::default(),
             state: json!({"id": "did:webvh:abc123:example.com"}),
             proof: vec![],
@@ -570,7 +574,7 @@ mod tests {
         for bad_purpose in ["authentication", "keyAgreement", "capabilityInvocation", ""] {
             let entry = LogEntry::Spec1_0(LogEntry1_0 {
                 version_id: "1-abcdef".to_string(),
-                version_time: Utc::now().fixed_offset(),
+                version_time: ts(SystemTime::now()),
                 parameters: Parameters1_0::default(),
                 state: json!({}),
                 proof: vec![DataIntegrityProof::new(
@@ -599,7 +603,7 @@ mod tests {
     fn test_invalid_cryptosuite_rejected() {
         let entry = LogEntry::Spec1_0(LogEntry1_0 {
             version_id: "1-abcdef".to_string(),
-            version_time: Utc::now().fixed_offset(),
+            version_time: ts(SystemTime::now()),
             parameters: Parameters1_0::default(),
             state: json!({}),
             proof: vec![DataIntegrityProof::new(
@@ -807,8 +811,8 @@ mod tests {
     #[test]
     fn test_version_time_strictly_after_previous() {
         // Current versionTime is after previous → should pass
-        let now = Utc::now().fixed_offset();
-        let previous = make_log_entry_with_time(now - Duration::seconds(10));
+        let now = SystemTime::now();
+        let previous = make_log_entry_with_time(now - Duration::from_secs(10));
         let current = make_log_entry_with_time(now);
 
         assert!(current.verify_version_time(Some(&previous)).is_ok());
@@ -822,7 +826,7 @@ mod tests {
     #[test]
     fn test_version_time_equal_to_previous() {
         // Current versionTime equals previous → must fail (spec requires strictly greater)
-        let now = Utc::now().fixed_offset();
+        let now = SystemTime::now();
         let previous = make_log_entry_with_time(now);
         let current = make_log_entry_with_time(now);
 
@@ -844,9 +848,9 @@ mod tests {
     #[test]
     fn test_version_time_before_previous() {
         // Current versionTime is before previous → must fail
-        let now = Utc::now().fixed_offset();
+        let now = SystemTime::now();
         let previous = make_log_entry_with_time(now);
-        let current = make_log_entry_with_time(now - Duration::seconds(10));
+        let current = make_log_entry_with_time(now - Duration::from_secs(10));
 
         let result = current.verify_version_time(Some(&previous));
         assert!(result.is_err());
@@ -866,7 +870,7 @@ mod tests {
     #[test]
     fn test_version_time_no_previous() {
         // First entry (no previous) → should pass
-        let now = Utc::now().fixed_offset();
+        let now = SystemTime::now();
         let current = make_log_entry_with_time(now);
 
         assert!(current.verify_version_time(None).is_ok());
@@ -972,7 +976,7 @@ mod tests {
     fn test_verify_version_id_first_entry_not_one() {
         let mut entry = LogEntry::Spec1_0(LogEntry1_0 {
             version_id: "5-abc123".to_string(),
-            version_time: Utc::now().fixed_offset(),
+            version_time: ts(SystemTime::now()),
             parameters: Parameters1_0::default(),
             state: json!({"id": "did:webvh:scid:example.com"}),
             proof: vec![DataIntegrityProof::new(
@@ -1005,7 +1009,7 @@ mod tests {
     fn test_verify_version_id_not_incremented() {
         let previous = LogEntry::Spec1_0(LogEntry1_0 {
             version_id: "1-abc123".to_string(),
-            version_time: (Utc::now() - Duration::seconds(10)).fixed_offset(),
+            version_time: ts(SystemTime::now() - Duration::from_secs(10)),
             parameters: Parameters1_0 {
                 scid: Some(Arc::new("scidtest".to_string())),
                 ..Parameters1_0::default()
@@ -1015,7 +1019,7 @@ mod tests {
         });
         let mut current = LogEntry::Spec1_0(LogEntry1_0 {
             version_id: "5-xyz789".to_string(), // should be 2, not 5
-            version_time: Utc::now().fixed_offset(),
+            version_time: ts(SystemTime::now()),
             parameters: Parameters1_0::default(),
             state: json!({"id": "did:webvh:scidtest:example.com"}),
             proof: vec![],
@@ -1098,7 +1102,7 @@ mod tests {
     /// changes or manipulate version ordering; the spec prohibits them.
     #[test]
     fn test_verify_version_time_future_error() {
-        let future_time = (Utc::now() + Duration::hours(1)).fixed_offset();
+        let future_time = SystemTime::now() + Duration::from_secs(3600);
         let entry = make_log_entry_with_time(future_time);
         let result = entry.verify_version_time(None);
         assert!(result.is_err());

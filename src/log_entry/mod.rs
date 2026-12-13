@@ -11,8 +11,8 @@ use affinidi_data_integrity::{
     DataIntegrityProof, VerifyOptions, crypto_suites::CryptoSuite, did_vm::ResolvedKey,
 };
 use affinidi_secrets_resolver::secrets::KeyType;
+use affinidi_time::Rfc3339Timestamp;
 use base58::ToBase58;
-use chrono::{DateTime, FixedOffset};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use serde_json_canonicalizer::to_string;
@@ -191,8 +191,8 @@ pub trait LogEntryMethods {
     /// LogEntry Parameters versionTime
     fn get_version_time_string(&self) -> String;
 
-    /// LogEntry Parameters versionTime
-    fn get_version_time(&self) -> DateTime<FixedOffset>;
+    /// LogEntry Parameters versionTime, as the instant it names.
+    fn get_version_time(&self) -> std::time::SystemTime;
 
     /// Returns the versionId for this log entry.
     fn get_version_id(&self) -> &str;
@@ -245,21 +245,10 @@ pub trait LogEntryMethods {
 pub(crate) trait LogEntryCreate {
     fn create(
         version_id: String,
-        version_time: DateTime<FixedOffset>,
+        version_time: Rfc3339Timestamp,
         parameters: Parameters,
         state: Value,
     ) -> Result<LogEntry, DIDWebVHError>;
-}
-
-/// Shared helper: serialize versionTime with seconds-only precision
-pub(crate) fn format_version_time<S>(
-    date: &DateTime<FixedOffset>,
-    serializer: S,
-) -> Result<S::Ok, S::Error>
-where
-    S: serde::Serializer,
-{
-    serializer.serialize_str(&date.to_rfc3339_opts(chrono::SecondsFormat::Secs, true))
 }
 
 /// Shared helper: split a versionId into (number, hash)
@@ -333,12 +322,11 @@ macro_rules! impl_log_entry_common {
 
         impl crate::log_entry::LogEntryMethods for $type {
             fn get_version_time_string(&self) -> String {
-                self.version_time
-                    .to_rfc3339_opts(chrono::SecondsFormat::Secs, true)
+                self.version_time.as_str().to_string()
             }
 
-            fn get_version_time(&self) -> chrono::DateTime<chrono::FixedOffset> {
-                self.version_time
+            fn get_version_time(&self) -> std::time::SystemTime {
+                self.version_time.system_time()
             }
 
             fn get_version_id(&self) -> &str {
@@ -615,7 +603,7 @@ impl LogEntry {
     /// Create a new LogEntry depending on the WebVH Version
     pub(crate) fn create(
         version_id: String,
-        version_time: DateTime<FixedOffset>,
+        version_time: Rfc3339Timestamp,
         parameters: Parameters,
         state: Value,
         webvh_version: Version,
@@ -690,7 +678,7 @@ impl LogEntryMethods for LogEntry {
         }
     }
 
-    fn get_version_time(&self) -> DateTime<FixedOffset> {
+    fn get_version_time(&self) -> std::time::SystemTime {
         match self {
             LogEntry::Spec1_0(log_entry) => log_entry.get_version_time(),
             LogEntry::Spec1_0Pre(log_entry) => log_entry.get_version_time(),
@@ -714,10 +702,15 @@ impl LogEntryMethods for LogEntry {
 
 #[cfg(test)]
 mod tests {
+    #[allow(unused_imports)]
+    use std::time::{Duration, SystemTime};
+    #[allow(dead_code)]
+    fn ts(t: SystemTime) -> affinidi_time::Rfc3339Timestamp {
+        affinidi_time::Rfc3339Timestamp::from_system_time_secs(t).unwrap()
+    }
     use super::*;
     use crate::{Version, parameters::spec_1_0::Parameters1_0};
     use affinidi_data_integrity::{DataIntegrityProof, crypto_suites::CryptoSuite};
-    use chrono::Utc;
     use serde_json::json;
 
     // ===== MetaData tests =====
@@ -847,7 +840,7 @@ mod tests {
     fn test_deserialize_v1_0_ok() {
         let json = serde_json::to_string(&LogEntry::Spec1_0(LogEntry1_0 {
             version_id: "1-abc".to_string(),
-            version_time: Utc::now().fixed_offset(),
+            version_time: ts(SystemTime::now()),
             parameters: Parameters1_0::default(),
             state: json!({"id": "did:webvh:scid:example.com"}),
             proof: vec![],
@@ -883,7 +876,7 @@ mod tests {
     fn test_from_string_v1_0() {
         let json = serde_json::to_string(&LogEntry::Spec1_0(LogEntry1_0 {
             version_id: "1-abc".to_string(),
-            version_time: Utc::now().fixed_offset(),
+            version_time: ts(SystemTime::now()),
             parameters: Parameters1_0::default(),
             state: json!({}),
             proof: vec![],
@@ -920,7 +913,7 @@ mod tests {
     fn test_get_did_document_with_services() {
         let entry = LogEntry::Spec1_0(LogEntry1_0 {
             version_id: "1-abc".to_string(),
-            version_time: Utc::now().fixed_offset(),
+            version_time: ts(SystemTime::now()),
             parameters: Parameters1_0::default(),
             state: json!({
                 "id": "did:webvh:scid123:example.com",
@@ -947,7 +940,7 @@ mod tests {
     fn test_get_did_document_missing_id_error() {
         let entry = LogEntry::Spec1_0(LogEntry1_0 {
             version_id: "1-abc".to_string(),
-            version_time: Utc::now().fixed_offset(),
+            version_time: ts(SystemTime::now()),
             parameters: Parameters1_0::default(),
             state: json!({"noId": true}),
             proof: vec![],
@@ -967,7 +960,7 @@ mod tests {
     fn test_save_and_load_roundtrip() {
         let entry = LogEntry::Spec1_0(LogEntry1_0 {
             version_id: "1-abc".to_string(),
-            version_time: Utc::now().fixed_offset(),
+            version_time: ts(SystemTime::now()),
             parameters: Parameters1_0::default(),
             state: json!({"id": "did:webvh:scid:example.com"}),
             proof: vec![],
@@ -993,7 +986,7 @@ mod tests {
     fn test_generate_hash_deterministic() {
         let entry = LogEntry::Spec1_0(LogEntry1_0 {
             version_id: "1-abc".to_string(),
-            version_time: Utc::now().fixed_offset(),
+            version_time: ts(SystemTime::now()),
             parameters: Parameters1_0::default(),
             state: json!({"id": "did:webvh:scid:example.com"}),
             proof: vec![],
@@ -1046,11 +1039,11 @@ mod tests {
         )
         .unwrap();
 
-        let now = Utc::now().fixed_offset();
+        let now = SystemTime::now();
         let mk = |state| {
             LogEntry::Spec1_0(LogEntry1_0 {
                 version_id: "1-abc".to_string(),
-                version_time: now,
+                version_time: ts(now),
                 parameters: Parameters1_0::default(),
                 state,
                 proof: vec![],
@@ -1073,11 +1066,11 @@ mod tests {
         let svc_a = json!({"id": "#a", "type": "X", "serviceEndpoint": "https://a"});
         let svc_b = json!({"id": "#b", "type": "Y", "serviceEndpoint": "https://b"});
 
-        let now = Utc::now().fixed_offset();
+        let now = SystemTime::now();
         let mk = |services: Vec<serde_json::Value>| {
             LogEntry::Spec1_0(LogEntry1_0 {
                 version_id: "1-abc".to_string(),
-                version_time: now,
+                version_time: ts(now),
                 parameters: Parameters1_0::default(),
                 state: json!({
                     "id": "did:webvh:scid:example.com",
@@ -1104,11 +1097,11 @@ mod tests {
     /// strongly-typed `Vec` fields rather than raw JSON arrays.
     #[test]
     fn test_jcs_preserves_authentication_array_order() {
-        let now = Utc::now().fixed_offset();
+        let now = SystemTime::now();
         let mk = |refs: Vec<&str>| {
             LogEntry::Spec1_0(LogEntry1_0 {
                 version_id: "1-abc".to_string(),
-                version_time: now,
+                version_time: ts(now),
                 parameters: Parameters1_0::default(),
                 state: json!({
                     "id": "did:webvh:scid:example.com",
@@ -1135,7 +1128,7 @@ mod tests {
     fn test_get_did_document_does_not_affect_hash() {
         let entry = LogEntry::Spec1_0(LogEntry1_0 {
             version_id: "1-abc".to_string(),
-            version_time: Utc::now().fixed_offset(),
+            version_time: ts(SystemTime::now()),
             parameters: Parameters1_0::default(),
             state: json!({
                 "id": "did:webvh:scid123:example.com",
@@ -1179,7 +1172,7 @@ mod tests {
     fn test_create_v1_0_pre_error() {
         let result = LogEntry::create(
             "1-test".to_string(),
-            Utc::now().fixed_offset(),
+            ts(SystemTime::now()),
             Parameters::default(),
             json!({}),
             Version::V1_0Pre,
@@ -1234,7 +1227,7 @@ mod tests {
     fn test_get_webvh_version() {
         let entry_1_0 = LogEntry::Spec1_0(LogEntry1_0 {
             version_id: "1-abc".to_string(),
-            version_time: Utc::now().fixed_offset(),
+            version_time: ts(SystemTime::now()),
             parameters: Parameters1_0::default(),
             state: json!({}),
             proof: vec![],

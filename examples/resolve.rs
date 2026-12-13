@@ -4,8 +4,9 @@
 //! transitions, and displays the resolved DID Document and metadata.
 //!
 //! Run with: `cargo run --example resolve -- did:webvh:<scid>:example.com`
+#[allow(unused_imports)]
+use std::time::{Duration, SystemTime};
 
-use chrono::{TimeDelta, Utc};
 use clap::Parser;
 use console::style;
 use didwebvh_rs::prelude::*;
@@ -70,12 +71,12 @@ async fn main() {
     println!(
         "{}{}{}",
         style("Time Taken: ").color256(69),
-        style(elapsed.num_milliseconds()).color256(141),
+        style(elapsed.as_millis()).color256(141),
         style("ms").color256(69)
     );
 }
 
-async fn resolve(did: &str, options: ResolveOptions) -> TimeDelta {
+async fn resolve(did: &str, options: ResolveOptions) -> Duration {
     let max_kb = options.max_response_bytes / 1024;
     println!(
         "{}{}",
@@ -84,14 +85,14 @@ async fn resolve(did: &str, options: ResolveOptions) -> TimeDelta {
     );
 
     let mut webvh = DIDWebVHState::default();
-    let start = Utc::now();
+    let start = std::time::Instant::now();
     let (log_entry, meta) = match webvh.resolve(did, options).await {
         Ok(res) => res,
         Err(e) => {
             panic!("Error: {e:?}");
         }
     };
-    let stop = Utc::now();
+    let stop = std::time::Instant::now();
 
     let did_document = match log_entry.get_did_document() {
         Ok(doc) => doc,
@@ -113,5 +114,5 @@ async fn resolve(did: &str, options: ResolveOptions) -> TimeDelta {
         style(serde_json::to_string_pretty(&meta).unwrap()).color256(214)
     );
 
-    stop.signed_duration_since(start)
+    stop - start
 }

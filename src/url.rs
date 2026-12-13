@@ -1,9 +1,9 @@
 use crate::{DIDWebVHError, host_policy::HostPolicy};
-use chrono::{DateTime, FixedOffset};
 use std::fmt::{Display, Formatter};
+use std::time::SystemTime;
 use url::Url;
 
-type QueryPairs = (Option<String>, Option<DateTime<FixedOffset>>, Option<u32>);
+type QueryPairs = (Option<String>, Option<SystemTime>, Option<u32>);
 
 /// Distinguishes the type of resource a WebVH URL points to.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -55,7 +55,7 @@ pub struct WebVHURL {
     pub query_version_id: Option<String>,
 
     /// Helper pointing to versionTime
-    pub query_version_time: Option<DateTime<FixedOffset>>,
+    pub query_version_time: Option<SystemTime>,
 
     /// Helper pointing to versionNumber
     pub query_version_number: Option<u32>,
@@ -325,7 +325,7 @@ impl WebVHURL {
                     if key == "versionId" {
                         version_id = Some(value.to_string());
                     } else if key == "versionTime" {
-                        version_time = Some(DateTime::parse_from_rfc3339(value)
+                        version_time = Some(affinidi_time::parse_rfc3339(value)
                             .map_err(|e| {
                                 DIDWebVHError::DIDError(format!("DID Query parameter (versionTime) is invalid. Must be RFC 3339 compliant: {e}"
                                 ))
