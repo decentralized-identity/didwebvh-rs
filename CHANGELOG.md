@@ -45,6 +45,9 @@ from the Affinidi crates' public APIs (affinidi-tdk-rs #1176).
 
 #### Notes
 
+- Accepts `affinidi-data-integrity` 0.11 as well as 0.10 (`>=0.10.1, <0.12`).
+  0.11 changes only that crate's time types, which this crate does not use,
+  so the Affinidi TDK's chrono-free release can share one copy with it.
 - Current time comes from `affinidi_time::now()`, which also works on
   `wasm32-unknown-unknown`, where `SystemTime::now()` panics. On that target a
   second entry within the same second is refused rather than waited for.

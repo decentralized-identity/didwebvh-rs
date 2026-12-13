@@ -52,7 +52,7 @@ experimental-pqc = [
 ]
 
 [dependencies]
-affinidi-data-integrity = { version = ">=0.10.1, <0.11" }
+affinidi-data-integrity = { version = ">=0.10.1, <0.12" }
 affinidi-did-common = ">=0.6, <0.7"
 affinidi-time = "0.1"
 affinidi-secrets-resolver = ">=0.7, <0.8"
