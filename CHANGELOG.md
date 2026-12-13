@@ -20,7 +20,9 @@
     `mldsa87-jcs-2024` is refused. ML-DSA multikeys must be base64url.
     ML-DSA signers and witnesses are written as `did:key:u…#vm`
     ([did-key-spec#78](https://github.com/w3c-ccg/did-key-spec/pull/78));
-    `did:key:<mk>#<mk>`, as the draft writes, is accepted too.
+    `did:key:<mk>#<mk>`, as the draft writes, is accepted too. **To be
+    verified before merging:** `#vm` is ahead of both specs. did-key-spec#78
+    is not merged, and the v1.1 draft writes `#<mk>`.
     Witnesses may use the v1.1 suites. Duplicate `nextKeyHashes` values are
     refused (the v1.1 schema's `uniqueItems`).
   - A v1.1 entry's `proof` may be a single proof object as well as an

@@ -109,6 +109,12 @@ pub(crate) fn require_canonical_proof_value(
 /// The fixed fragment of a did:key verification method for key types whose
 /// multikey is base64url (`u…`): ML-DSA, under
 /// [did-key-spec#78](https://github.com/w3c-ccg/did-key-spec/pull/78).
+///
+/// TO VERIFY BEFORE MERGING v1.1: this crate writes `#vm` ahead of both
+/// specs. did-key-spec#78 is not merged, and the did:webvh v1.1 draft
+/// (didwebvh#325) writes the long `#<mk>` form. Before v1.1 support leaves
+/// draft, confirm `#vm` is what both specs settle on; if not, change what
+/// [`did_key_verification_method`] writes. Both forms are read either way.
 pub(crate) const DID_KEY_VM_FRAGMENT: &str = "vm";
 
 /// The `<mk>` of a did:key verification method: `did:key:<mk>#<mk>`, or
