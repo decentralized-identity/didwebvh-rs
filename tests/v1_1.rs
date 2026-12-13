@@ -1037,3 +1037,66 @@ async fn resolver_refuses_unsigned_entries_and_missing_next_key_hashes() {
         .remove("nextKeyHashes");
     assert!(resolve(&v.to_string()).is_err());
 }
+
+/// A v1.0 DID whose updates were stopped with `updateKeys: []` cannot be
+/// upgraded (§Upgrading, "DIDs that cannot be upgraded") — nor updated.
+#[tokio::test]
+async fn stopped_v1_0_did_cannot_be_upgraded() {
+    let base = base();
+    let k1 = key(KeyType::Ed25519);
+    let pq = key(KeyType::MlDsa65);
+    let mut state = v1_0_genesis(base, &k1, None).await;
+    append(
+        &mut state,
+        1,
+        base,
+        |p| p.update_keys = Some(Arc::new(vec![])),
+        &[&k1],
+    )
+    .await
+    .expect("stopping updates is signed by the active key");
+
+    // Writer refuses both a v1.0 update and the upgrade.
+    assert!(append(&mut state, 2, base, |_| {}, &[&k1]).await.is_err());
+    assert_err_contains(
+        append(
+            &mut state,
+            2,
+            base,
+            |p| {
+                p.method = Some(Version::V1_1);
+                p.update_keys = None;
+                p.next_key_hashes = hashes(&[&pq]);
+            },
+            &[&k1],
+        )
+        .await,
+        "updateKeys",
+    );
+
+    // Resolver refuses a forged upgrade.
+    let prev = &state.log_entries()[1].log_entry;
+    let bad = forge(
+        prev,
+        3,
+        at(base, 2),
+        json!({"method": "did:webvh:1.1", "nextKeyHashes": [hash(&pq).to_string()]}),
+        &[(&k1, CryptoSuite::EddsaJcs2022)],
+    )
+    .await;
+    assert!(resolve(&format!("{}\n{}", jsonl(&state), line(&bad))).is_err());
+}
+
+/// The v1.1 schema: `nextKeyHashes` items are unique.
+#[tokio::test]
+async fn duplicate_next_key_hashes_refused() {
+    let k1 = key(KeyType::Ed25519);
+    let k2 = key(KeyType::Ed25519);
+    let mut params = v1_1_params(&[&k2]);
+    params.next_key_hashes = hashes(&[&k2, &k2]);
+    let mut state = DIDWebVHState::default();
+    assert_err_contains(
+        state.create_log_entry(None, &doc(), &params, &k1).await,
+        "more than once",
+    );
+}

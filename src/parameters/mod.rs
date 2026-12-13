@@ -476,9 +476,13 @@ impl Parameters {
                                     .to_string(),
                             ));
                             }
-                            // If empty, turn off updateKeys
+                            // If empty, turn off updateKeys. This entry is still
+                            // authorized by the previous keys, but
+                            // `active_update_keys` is forward-looking: no key may
+                            // sign a later entry (didwebvh 1.0; and v1.1
+                            // §Upgrading: such a DID "cannot be upgraded").
                             new_parameters.update_keys = Some(Arc::new(Vec::new()));
-                            new_parameters.active_update_keys = previous.active_update_keys.clone();
+                            new_parameters.active_update_keys = Arc::new(Vec::new());
                         } else if !new_parameters.pre_rotation_active && pre_rotation_previous_value
                         {
                             // Key pre-rotation has been turned off by this entry.
@@ -715,6 +719,16 @@ impl Parameters {
         new_parameters.update_keys = None;
         new_parameters.active_update_keys = Arc::new(Vec::new());
         new_parameters.pre_rotation_active = false;
+
+        // The v1.1 schema: nextKeyHashes items are unique.
+        if let Some(next_key_hashes) = &self.next_key_hashes {
+            let mut seen = std::collections::BTreeSet::new();
+            if let Some(dup) = next_key_hashes.iter().find(|h| !seen.insert(h.as_str())) {
+                return Err(DIDWebVHError::ParametersError(format!(
+                    "nextKeyHashes lists {dup} more than once"
+                )));
+            }
+        }
 
         let Some(previous) = previous else {
             let Some(next_key_hashes) = &self.next_key_hashes else {

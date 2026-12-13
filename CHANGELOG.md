@@ -18,7 +18,8 @@
     The suites are `eddsa-jcs-2022`, `mldsa44-jcs-2024` and
     `mldsa65-jcs-2024`, each bound to its key type, and
     `mldsa87-jcs-2024` is refused. ML-DSA multikeys must be base64url.
-    Witnesses may use the v1.1 suites.
+    Witnesses may use the v1.1 suites. Duplicate `nextKeyHashes` values are
+    refused (the v1.1 schema's `uniqueItems`).
   - Upgrading v1.0 → v1.1, with or without v1.0 pre-rotation. The SCID
     is kept, and downgrades are refused.
   - Writing: `DIDWebVHState::create_log_entry_with_signers`,
@@ -45,6 +46,9 @@
 
 #### Fixed
 
+- **`updateKeys: []` did not stop updates (v1.0).** The previous keys stayed
+  active, so the "stopped" DID could still be updated, or upgraded to v1.1,
+  by its old key. An emptied `updateKeys` now authorizes no later entry.
 - **An unknown `method` was read as v1.0.** A log entry naming any
   `method` other than a supported `did:webvh` version (or a non-string
   `method`) is now refused.
