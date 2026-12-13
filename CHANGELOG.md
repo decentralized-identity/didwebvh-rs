@@ -2,6 +2,54 @@
 
 ## Unreleased
 
+### Release 0.10.0 — std time types; strictly increasing `versionTime` (breaking)
+
+Part of the coordinated removal of `chrono` (unmaintained, RUSTSEC-2026-0543)
+from the Affinidi crates' public APIs (affinidi-tdk-rs #1176).
+
+#### Changed (breaking)
+
+- **No `chrono` type in the public API.** Instants are `std::time::SystemTime`;
+  the dependency is gone.
+  - `LogEntry1_0::version_time` and `LogEntry1_0Pre::version_time` are
+    `affinidi_time::Rfc3339Timestamp` (was `DateTime<FixedOffset>`): the
+    `versionTime` text **as received**, with `system_time()` for the instant.
+  - `LogEntryMethods::get_version_time()` returns `SystemTime`;
+    `get_version_time_string()` returns the received text.
+  - `CreateDIDConfig::version_time`, `UpdateDIDConfig::version_time`, their
+    builders' `version_time(..)`, `DIDWebVHState::create_log_entry` and
+    `get_specific_log_entry` take `SystemTime`.
+  - `DIDWebVHState::expires()` and `WebVHURL::query_version_time` are
+    `SystemTime`.
+- **`versionTime` keeps its received text.** A log entry read from a log is
+  written back byte for byte, and its entry hash is checked over what the log
+  actually holds. Before, `versionTime` was re-written as whole seconds with
+  `Z`, so an entry from another implementation that used `+00:00` or
+  fractional seconds would hash differently. Spec-conformant logs (`Z`, whole
+  seconds) are unaffected. New entries are still stamped in whole seconds
+  with `Z`.
+
+#### Fixed
+
+- **Back-to-back entries got the same `versionTime`, so the written log
+  stopped before the second.** Entries were compared in memory with sub-second
+  precision but written in whole seconds, so two entries within one second
+  (always the case for deactivation, which writes two) passed validation in
+  memory, but the log read back was truncated at the second entry: a resolver
+  never saw the deactivation. `create_log_entry` now stamps whole seconds and,
+  with no `version_time` given, waits for the next second when the previous
+  entry has the current one; a caller-supplied `version_time` that is not
+  later in whole seconds is refused with `LogEntryError`.
+- `DIDWebVHState`'s `updated` metadata after an append is RFC 3339 text, as
+  `created` is. It was chrono's display form (`2026-12-13 05:00:00 +00:00`).
+
+#### Notes
+
+- Current time comes from `affinidi_time::now()`, which also works on
+  `wasm32-unknown-unknown`, where `SystemTime::now()` panics. On that target a
+  second entry within the same second is refused rather than waited for.
+- Requires `affinidi-time` 0.1.
+
 ### Release 0.9.1 — ML-DSA-65 and ML-DSA-87 log proofs under `experimental-pqc`
 
 #### Added

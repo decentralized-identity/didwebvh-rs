@@ -31,9 +31,7 @@ use crate::{
     url::WebVHURL,
     witness::proofs::WitnessProofCollection,
 };
-use chrono::DateTime;
 #[cfg(feature = "network")]
-use chrono::Utc;
 #[cfg(feature = "network")]
 use reqwest::{Client, StatusCode};
 #[cfg(feature = "network")]
@@ -304,7 +302,7 @@ impl DIDWebVHState {
 
             // Have LogEntries and Witness Proofs, now can validate the DID
             self.validated = false;
-            self.expires = DateTime::default();
+            self.expires = crate::Expiry::default();
 
             self.resolve_state(&parsed_did_url)
         }
@@ -415,7 +413,7 @@ impl DIDWebVHState {
             self.log_entries = parsed_entries;
             self.witness_proofs = witness_collection;
             self.validated = false;
-            self.expires = DateTime::default();
+            self.expires = crate::Expiry::default();
 
             self.resolve_state(&parsed_did_url)
         }
@@ -513,7 +511,7 @@ impl DIDWebVHState {
                 ));
             }
 
-            if !self.validated || self.expires < Utc::now() {
+            if !self.validated || self.expires.0 < affinidi_time::now() {
                 // Refuse a host the policy does not allow before any client is
                 // built or request made. Each fetch below repeats the check.
                 parsed_did_url.get_fetch_url(LOG_FILE, options.host_policy)?;
@@ -641,7 +639,7 @@ impl DIDWebVHState {
                 self.log_entries = log_entries;
                 self.witness_proofs = witness_proofs;
                 self.validated = false;
-                self.expires = DateTime::default();
+                self.expires = crate::Expiry::default();
             }
 
             self.resolve_state(&parsed_did_url)

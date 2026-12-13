@@ -206,10 +206,15 @@ impl WitnessProofCollection {
 
 #[cfg(test)]
 mod tests {
+    #[allow(unused_imports)]
+    use std::time::{Duration, SystemTime};
+    #[allow(dead_code)]
+    fn ts(t: SystemTime) -> affinidi_time::Rfc3339Timestamp {
+        affinidi_time::Rfc3339Timestamp::from_system_time_secs(t).unwrap()
+    }
     use std::sync::Arc;
 
     use affinidi_data_integrity::{DataIntegrityProof, SignOptions};
-    use chrono::Utc;
     use serde_json::json;
 
     use crate::{
@@ -240,7 +245,7 @@ mod tests {
                 proof: vec![],
                 parameters: Parameters1_0::default(),
                 version_id: "1-abcd".to_string(),
-                version_time: Utc::now().fixed_offset(),
+                version_time: ts(SystemTime::now()),
                 state: json!({}),
             }),
             validated_parameters: Parameters {
@@ -272,7 +277,7 @@ mod tests {
                 proof: vec![],
                 parameters: Parameters1_0::default(),
                 version_id: version_id.to_string(),
-                version_time: Utc::now().fixed_offset(),
+                version_time: ts(SystemTime::now()),
                 state: json!({}),
             }),
             validated_parameters: Parameters {

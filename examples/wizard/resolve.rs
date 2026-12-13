@@ -1,7 +1,8 @@
-use chrono::Utc;
 use console::style;
 use dialoguer::{Input, theme::ColorfulTheme};
 use didwebvh_rs::{DIDWebVHState, log_entry::LogEntryMethods, resolve::ResolveOptions};
+#[allow(unused_imports)]
+use std::time::{Duration, SystemTime};
 
 pub async fn resolve() {
     let did: String = Input::with_theme(&ColorfulTheme::default())
@@ -27,16 +28,16 @@ pub async fn resolve() {
         style(")").color256(69),
     );
 
-    let start = Utc::now();
+    let start = std::time::Instant::now();
     match webvh.resolve(&did, ResolveOptions::default()).await {
         Ok((log_entry, metadata)) => {
-            let end = Utc::now();
+            let end = std::time::Instant::now();
             println!(
                 "{}{}{}{}{}",
                 style("Sucessfully resolved (").color256(69),
                 style(did).color256(141),
                 style(") in ").color256(69),
-                style(end.signed_duration_since(start).num_milliseconds()).color256(141),
+                style(end.duration_since(start).as_millis()).color256(141),
                 style(" milliseconds").color256(69),
             );
 

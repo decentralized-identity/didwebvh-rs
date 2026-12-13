@@ -1,6 +1,6 @@
 [package]
 name = "didwebvh-rs"
-version = "0.9.1"
+version = "0.10.0"
 description = "Implementation of the did:webvh method in Rust"
 repository = "https://github.com/decentralized-identity/didwebvh-rs"
 edition = "2024"
@@ -54,13 +54,13 @@ experimental-pqc = [
 [dependencies]
 affinidi-data-integrity = { version = ">=0.10.1, <0.11" }
 affinidi-did-common = ">=0.6, <0.7"
+affinidi-time = "0.1"
 affinidi-secrets-resolver = ">=0.7, <0.8"
 
 ahash = { version = "0.8", features = ["serde"] }
 arbitrary = { version = "1", features = ["derive"], optional = true }
 async-trait = "0.1"
 base58 = "0.2"
-chrono = { version = "0.4", features = ["serde"] }
 reqwest = { version = "0.13", optional = true }
 serde = { version = "1.0", features = ["derive", "rc"] }
 serde_json = "1.0"
@@ -83,7 +83,9 @@ dialoguer = { version = "0.12", optional = true }
 # `tokio::net::lookup_host`. Declared here rather than relied on through
 # reqwest; `net` does not exist on wasm32-unknown-unknown.
 [target.'cfg(not(all(target_arch = "wasm32", target_os = "unknown")))'.dependencies]
-tokio = { version = "1", features = ["net"] }
+# `time`: a new log entry waits for the next whole second when the previous
+# entry has the current one (versionTime must strictly increase).
+tokio = { version = "1", features = ["net", "time"] }
 
 [dev-dependencies]
 anyhow = "1.0"
@@ -185,3 +187,4 @@ harness = false
 [[bench]]
 name = "did_benchmarks_nightly"
 required-features = ["nightly"]
+

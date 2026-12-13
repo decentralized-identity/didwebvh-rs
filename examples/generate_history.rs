@@ -29,7 +29,6 @@ use affinidi_data_integrity::{DataIntegrityProof, SignOptions, crypto_suites::Cr
 use affinidi_secrets_resolver::{SecretsResolver, SimpleSecretsResolver, secrets::Secret};
 use anyhow::{Result, anyhow, bail};
 use byte_unit::{Byte, UnitType};
-use chrono::{DateTime, Duration as ChronoDuration, FixedOffset, Utc};
 use clap::Parser;
 use console::style;
 use didwebvh_rs::{
@@ -134,15 +133,14 @@ pub async fn main() -> Result<()> {
 
     // Use a fixed start date in the past with 1-second increments to ensure
     // each versionTime is strictly greater than the previous (required by spec)
-    let base_time: DateTime<FixedOffset> =
-        (Utc::now() - ChronoDuration::seconds(i64::from(args.count) + 10)).fixed_offset();
+    let base_time: SystemTime = SystemTime::now() - Duration::from_secs(u64::from(args.count) + 10);
 
     // Generate initial DID
     let mut next = generate_did(&mut didwebvh, &mut secrets, &mut stats, &args, base_time).await?;
 
     // Loop for count months (first entry represents the first month)
     for i in 2..=args.count {
-        let version_time = base_time + ChronoDuration::seconds(i64::from(i));
+        let version_time = base_time + Duration::from_secs(u64::from(i));
         next = create_log_entry(
             &mut didwebvh,
             &mut secrets,
@@ -484,7 +482,7 @@ async fn generate_did(
     secrets: &mut SimpleSecretsResolver,
     stats: &mut Stats,
     args: &Args,
-    version_time: DateTime<FixedOffset>,
+    version_time: SystemTime,
 ) -> Result<Vec<Secret>> {
     let raw_did = r#"{
     "@context": [
@@ -652,7 +650,7 @@ async fn create_log_entry(
     previous_keys: &[Secret],
     count: u32,
     args: &Args,
-    version_time: DateTime<FixedOffset>,
+    version_time: SystemTime,
 ) -> Result<Vec<Secret>> {
     let old_log_entry = didwebvh
         .log_entries()

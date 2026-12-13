@@ -42,7 +42,7 @@ pub struct CreateDIDConfig<A: Signer = Secret, W: Signer = Secret> {
     /// `now`. Set this to control the entry timestamp — e.g. to backdate it so a
     /// rapid create-then-update sequence stays strictly increasing and not in the
     /// future (versionTime serializes at second granularity).
-    pub version_time: Option<chrono::DateTime<chrono::FixedOffset>>,
+    pub version_time: Option<std::time::SystemTime>,
 }
 
 /// Builder for constructing a [`CreateDIDConfig`].
@@ -75,7 +75,7 @@ pub struct CreateDIDConfigBuilder<A: Signer = Secret, W: Signer = Secret> {
     witness_secrets: HashMap<String, W>,
     also_known_as_web: bool,
     also_known_as_scid: bool,
-    version_time: Option<chrono::DateTime<chrono::FixedOffset>>,
+    version_time: Option<std::time::SystemTime>,
 }
 
 impl<A: Signer, W: Signer> CreateDIDConfigBuilder<A, W> {
@@ -147,7 +147,7 @@ impl<A: Signer, W: Signer> CreateDIDConfigBuilder<A, W> {
     }
 
     /// Set an explicit versionTime for the genesis log entry (default: `now`).
-    pub fn version_time(mut self, version_time: chrono::DateTime<chrono::FixedOffset>) -> Self {
+    pub fn version_time(mut self, version_time: std::time::SystemTime) -> Self {
         self.version_time = Some(version_time);
         self
     }

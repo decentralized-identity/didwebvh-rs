@@ -627,3 +627,62 @@ async fn multi_step_sequence_does_not_poison_state() {
             .unwrap_or_else(|e| panic!("entry {i}: re-verification failed after chain: {e:?}"));
     }
 }
+
+/// Deactivation writes two entries back to back. Their `versionTime`s must
+/// strictly increase in the log as written (whole seconds), so the log read
+/// back validates through to the deactivation instead of stopping before it.
+#[tokio::test]
+async fn deactivated_log_validates_after_a_round_trip() {
+    let (state, key, _) = create_test_did(false).await;
+    let config = UpdateDIDConfig::builder()
+        .state(state)
+        .signing_key(key)
+        .deactivate(true)
+        .build()
+        .unwrap();
+    let result = update_did(config).await.unwrap();
+    let jsonl = result
+        .state()
+        .log_entries()
+        .iter()
+        .map(|e| serde_json::to_string(&e.log_entry).unwrap())
+        .collect::<Vec<_>>()
+        .join("\n");
+
+    let parsed = didwebvh_rs::DIDWebVHState::parse_log_entries(&jsonl).unwrap();
+    let mut reloaded = didwebvh_rs::DIDWebVHState::from_log_entries(
+        parsed.into_iter().map(|s| s.log_entry).collect(),
+    );
+    let report = reloaded.validate().expect("validate runs");
+    assert!(
+        report.truncated.is_none(),
+        "the written log stops early: {:?}",
+        report.truncated
+    );
+    assert!(reloaded.deactivated());
+}
+
+/// A caller-supplied `versionTime` that is not later, in whole seconds, than
+/// the previous entry's is refused when the entry is created.
+#[tokio::test]
+async fn a_version_time_that_does_not_advance_is_refused() {
+    let (state, key, _) = create_test_did(false).await;
+    use didwebvh_rs::log_entry::LogEntryMethods;
+    let previous = state
+        .log_entries()
+        .last()
+        .unwrap()
+        .log_entry
+        .get_version_time();
+    let config = UpdateDIDConfig::builder()
+        .state(state)
+        .signing_key(key)
+        .ttl(7200)
+        .version_time(previous + std::time::Duration::from_millis(500))
+        .build()
+        .unwrap();
+    let Err(err) = update_did(config).await else {
+        panic!("a versionTime that does not advance must be refused");
+    };
+    assert!(err.to_string().contains("must be later"), "{err}");
+}

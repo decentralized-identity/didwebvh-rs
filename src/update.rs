@@ -145,7 +145,7 @@ pub struct UpdateDIDConfig<A: Signer = Secret, W: Signer = Secret> {
     /// `now`. Set this to control the entry timestamp — e.g. to backdate it so a
     /// rapid create-then-update sequence stays strictly increasing and not in the
     /// future (versionTime serializes at second granularity).
-    pub version_time: Option<chrono::DateTime<chrono::FixedOffset>>,
+    pub version_time: Option<std::time::SystemTime>,
 }
 
 /// Builder for constructing an [`UpdateDIDConfig`].
@@ -165,7 +165,7 @@ pub struct UpdateDIDConfigBuilder<A: Signer = Secret, W: Signer = Secret> {
     deactivated: bool,
     migrate_to: Option<String>,
     witness_secrets: HashMap<String, W>,
-    version_time: Option<chrono::DateTime<chrono::FixedOffset>>,
+    version_time: Option<std::time::SystemTime>,
 }
 
 impl<A: Signer, W: Signer> UpdateDIDConfigBuilder<A, W> {
@@ -269,7 +269,7 @@ impl<A: Signer, W: Signer> UpdateDIDConfigBuilder<A, W> {
     }
 
     /// Set an explicit versionTime for the new log entry (default: `now`).
-    pub fn version_time(mut self, version_time: chrono::DateTime<chrono::FixedOffset>) -> Self {
+    pub fn version_time(mut self, version_time: std::time::SystemTime) -> Self {
         self.version_time = Some(version_time);
         self
     }
@@ -645,6 +645,12 @@ fn build_result(state: DIDWebVHState) -> Result<UpdateDIDResult, DIDWebVHError> 
 
 #[cfg(test)]
 mod tests {
+    #[allow(unused_imports)]
+    use std::time::{Duration, SystemTime};
+    #[allow(dead_code)]
+    fn ts(t: SystemTime) -> affinidi_time::Rfc3339Timestamp {
+        affinidi_time::Rfc3339Timestamp::from_system_time_secs(t).unwrap()
+    }
     use super::*;
     use crate::{
         create::{CreateDIDConfig, create_did},
@@ -659,8 +665,8 @@ mod tests {
     /// the new `version_time` builder methods must let the chain validate.
     #[tokio::test]
     async fn create_then_update_with_spaced_version_times_validates() {
-        let t_create = chrono::Utc::now().fixed_offset() - chrono::Duration::hours(1);
-        let t_update = t_create + chrono::Duration::minutes(1);
+        let t_create = SystemTime::now() - Duration::from_secs(3600);
+        let t_update = t_create + Duration::from_secs(60);
 
         // Genesis entry, backdated to now - 1h.
         let k1 = generate_signing_key();
@@ -735,7 +741,7 @@ mod tests {
     /// the next entry must reveal a pre-committed key and sign with it.
     #[tokio::test]
     async fn activate_pre_rotation_mid_chain_then_reveal_validates() {
-        let t0 = chrono::Utc::now().fixed_offset() - chrono::Duration::hours(1);
+        let t0 = SystemTime::now() - Duration::from_secs(3600);
 
         // v1: plain genesis, no pre-rotation.
         let k1 = generate_signing_key();
@@ -782,7 +788,7 @@ mod tests {
                 .document(edited_doc)
                 .update_keys(vec![Multibase::new(&pk2)])
                 .next_key_hashes(vec![Multibase::new(&hash3)])
-                .version_time(t0 + chrono::Duration::minutes(1))
+                .version_time(t0 + Duration::from_secs(60))
                 .build()
                 .unwrap(),
         )
@@ -802,7 +808,7 @@ mod tests {
                 .signing_key(k3)
                 .update_keys(vec![Multibase::new(&pk3)])
                 .next_key_hashes(vec![Multibase::new(&hash4)])
-                .version_time(t0 + chrono::Duration::minutes(2))
+                .version_time(t0 + Duration::from_mins(2))
                 .build()
                 .unwrap(),
         )
