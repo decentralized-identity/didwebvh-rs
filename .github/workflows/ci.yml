@@ -50,6 +50,20 @@ jobs:
       # every post-quantum cryptosuite.
       - run: cargo test
 
+  wasm:
+    name: WASM (wasm32-unknown-unknown)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+          targets: wasm32-unknown-unknown
+      - uses: Swatinem/rust-cache@v2
+      # Browser resolution, then offline log verification only.
+      - run: cargo clippy --locked --target wasm32-unknown-unknown -- -D warnings
+      - run: cargo clippy --locked --target wasm32-unknown-unknown --no-default-features -- -D warnings
+
   msrv:
     name: MSRV (1.95.0)
     runs-on: ubuntu-latest

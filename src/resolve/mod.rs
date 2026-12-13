@@ -36,7 +36,7 @@ use crate::{
 use reqwest::{Client, StatusCode};
 #[cfg(feature = "network")]
 use std::time::Duration;
-#[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
+#[cfg(all(feature = "network", target_arch = "wasm32", target_os = "unknown"))]
 use tracing::trace;
 #[cfg(feature = "network")]
 use tracing::warn;
@@ -192,7 +192,7 @@ impl DIDWebVH {
         if let Some(timeout) = fetch.request_timeout {
             request = request.timeout(timeout);
         }
-        let mut response = request.send().await.map_err(|e| {
+        let response = request.send().await.map_err(|e| {
             if let Some(blocked) = blocked_resolution_in_chain(&e) {
                 return DIDWebVHError::BlockedHost(blocked.to_string());
             }
@@ -224,17 +224,28 @@ impl DIDWebVH {
         }
 
         // Read body in chunks, enforcing the size limit as data arrives
+        #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+        let mut response = response;
+        // reqwest's browser client has no `Response::chunk`, only a stream.
+        #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
+        let mut stream = response.bytes_stream();
+
         let mut body = Vec::new();
         let mut total_bytes: u64 = 0;
-        while let Some(chunk) = response
-            .chunk()
-            .await
-            .map_err(|e| DIDWebVHError::NetworkError {
+        loop {
+            #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+            let next = response.chunk().await;
+            #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
+            let next = futures_util::StreamExt::next(&mut stream).await.transpose();
+
+            let Some(chunk) = next.map_err(|e| DIDWebVHError::NetworkError {
                 url: url_str.clone(),
                 status_code: Some(200),
                 message: format!("Failed to read response body: {e}"),
             })?
-        {
+            else {
+                break;
+            };
             total_bytes += chunk.len() as u64;
             if total_bytes > max_bytes {
                 return Err(DIDWebVHError::ResponseTooLarge {
@@ -524,7 +535,7 @@ impl DIDWebVHState {
                     // The browser's fetch follows redirects (reqwest's wasm
                     // client has no switch for it) and does not expose DNS, so
                     // only the name and literal checks apply here.
-                    let client = options.http_client.clone().unwrap_or_else(reqwest::Client::new);
+                    let client = options.http_client.clone().unwrap_or_default();
                     let fetch = FetchOptions {
                         max_bytes: options.max_response_bytes,
                         host_policy: options.host_policy,

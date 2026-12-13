@@ -24,7 +24,7 @@ ignored = ["getrandom"]
 [features]
 default = ["network"]
 ssi = ["dep:ssi", "network"]
-network = ["dep:reqwest"]
+network = ["dep:reqwest", "tokio/net", "dep:futures-util"]
 rustls = ["network", "reqwest/rustls"]
 native-tls = ["network", "reqwest/native-tls"]
 cli = ["dep:dialoguer", "dep:console"]
@@ -69,7 +69,6 @@ serde_with = "3.20"
 sha2 = "0.11"
 ssi = { version = "0.16", features = ["secp384r1"], optional = true }
 thiserror = "2.0"
-tokio = { version = "1" }
 tracing = { version = "0.1" }
 percent-encoding = "2.3"
 url = "2.5"
@@ -79,13 +78,25 @@ getrandom = { version = "0.4", features = ["wasm_js"] }
 console = { version = "0.16", optional = true }
 dialoguer = { version = "0.12", optional = true }
 
-# The native DNS guard (`host_policy::guarded_dns_resolver`) calls
-# `tokio::net::lookup_host`. Declared here rather than relied on through
-# reqwest; `net` does not exist on wasm32-unknown-unknown.
-[target.'cfg(not(all(target_arch = "wasm32", target_os = "unknown")))'.dependencies]
 # `time`: a new log entry waits for the next whole second when the previous
-# entry has the current one (versionTime must strictly increase).
-tokio = { version = "1", features = ["net", "time"] }
+# entry has the current one (versionTime must strictly increase). This is
+# needed offline too, so tokio itself is not optional here.
+#
+# The native DNS guard (`host_policy::guarded_dns_resolver`) calls
+# `tokio::net::lookup_host`, so `network` turns on `tokio/net`. tokio is a
+# dependency of this target table only (the browser build never uses it), so
+# that feature cannot reach wasm32-unknown-unknown, where `net` does not
+# build. Offline log verification (`default-features = false`) does not pull
+# `net`, which wasm32-wasip3 does not support either.
+[target.'cfg(not(all(target_arch = "wasm32", target_os = "unknown")))'.dependencies]
+tokio = { version = "1", features = ["time"] }
+
+# reqwest's browser client reads a body in chunks only through
+# `Response::bytes_stream`, which needs its `stream` feature. The chunks are
+# what lets `max_response_bytes` stop an oversized download early.
+[target.'cfg(all(target_arch = "wasm32", target_os = "unknown"))'.dependencies]
+futures-util = { version = "0.3", default-features = false, optional = true }
+reqwest = { version = "0.13", features = ["stream"], optional = true }
 
 [dev-dependencies]
 anyhow = "1.0"

@@ -42,6 +42,16 @@ from the Affinidi crates' public APIs (affinidi-tdk-rs #1176).
   later in whole seconds is refused with `LogEntryError`.
 - `DIDWebVHState`'s `updated` metadata after an append is RFC 3339 text, as
   `created` is. It was chrono's display form (`2026-12-13 05:00:00 +00:00`).
+- **Offline builds no longer pull tokio's `net` feature.** Log verification
+  without the `network` feature (`default-features = false`) enables only
+  tokio's `time`, so it builds for `wasm32-wasip3`, where `net` is
+  unsupported. `network` turns `net` on for native targets only. tokio is no
+  longer a dependency of `wasm32-unknown-unknown` builds of this crate.
+  (#63, thanks to the contributor.)
+- **The `network` feature builds for `wasm32-unknown-unknown` again.** The
+  browser client reads response bodies as a stream, so `max_response_bytes`
+  still stops an oversized download early. CI now lints this target with and
+  without `network`.
 
 #### Notes
 
