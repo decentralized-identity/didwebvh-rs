@@ -94,6 +94,12 @@ struct Args {
     #[arg(long, value_enum, default_value_t = Spec::default())]
     spec: Spec,
 
+    /// v1.1 only: write ML-DSA did:key verification methods in the long form
+    /// `did:key:<mk>#<mk>` (as the did:webvh v1.1 draft does) instead of the
+    /// `#vm` fragment of did-key-spec#78. For size comparisons.
+    #[arg(long)]
+    long_fragment: bool,
+
     /// Number of LogEntries to generate (default: 120)
     #[arg(short, long, default_value_t = 120)]
     count: u32,
@@ -520,9 +526,13 @@ fn print_run_summary(
 fn new_key(args: &Args) -> Result<(String, Secret)> {
     #[cfg(feature = "experimental-v1_1")]
     if args.spec.is_v1_1() {
-        return Ok(didwebvh_rs::did_key::generate_did_key_canonical(
-            args.key_type.key_type(),
-        )?);
+        let (did, mut key) =
+            didwebvh_rs::did_key::generate_did_key_canonical(args.key_type.key_type())?;
+        if args.long_fragment {
+            let mk = key.get_public_multikey()?;
+            key.id = format!("did:key:{mk}#{mk}");
+        }
+        return Ok((did, key));
     }
     Ok(generate_did_key(args.key_type.key_type())?)
 }
@@ -650,7 +660,7 @@ async fn generate_did(
         .await?;
 
     // Witness LogEntry
-    witness_log_entry(didwebvh, secrets, stats).await?;
+    witness_log_entry(didwebvh, secrets, stats, args).await?;
 
     Ok(vec![next_key1, next_key2])
 }
@@ -659,6 +669,7 @@ async fn witness_log_entry(
     didwebvh: &mut DIDWebVHState,
     secrets: &SimpleSecretsResolver,
     stats: &mut Stats,
+    args: &Args,
 ) -> Result<()> {
     let (log_entries, witness_proofs) = didwebvh.log_entries_and_witness_proofs_mut();
     let log_entry = log_entries
@@ -683,9 +694,16 @@ async fn witness_log_entry(
         // Get secret for Witness: its id is the witness's verification method
         // (`did:key:<mk>#vm` for an ML-DSA key under v1.1, else `#<mk>`).
         #[cfg(feature = "experimental-v1_1")]
-        let vm = didwebvh_rs::did_key::did_key_verification_method(key.1);
+        let vm = if args.long_fragment {
+            [witness.id.as_str(), "#", key.1].concat()
+        } else {
+            didwebvh_rs::did_key::did_key_verification_method(key.1)
+        };
         #[cfg(not(feature = "experimental-v1_1"))]
-        let vm = [witness.id.as_str(), "#", key.1].concat();
+        let vm = {
+            let _ = args;
+            [witness.id.as_str(), "#", key.1].concat()
+        };
         let Some(secret) = secrets.get_secret(&vm).await else {
             bail!("Couldn't find secret for witness ({})!", witness.id)
         };
@@ -771,7 +789,7 @@ async fn create_log_entry(
         .await?;
 
     // Witness LogEntry
-    witness_log_entry(didwebvh, secrets, stats).await?;
+    witness_log_entry(didwebvh, secrets, stats, args).await?;
 
     Ok(vec![next_key1, next_key2])
 }

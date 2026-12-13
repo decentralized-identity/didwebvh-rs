@@ -54,9 +54,9 @@ dependencies = [
 
 [[package]]
 name = "affinidi-data-integrity"
-version = "0.10.1"
+version = "0.10.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "68de5c67e6ff9f4979b089406dfbf544a6394789ce867c23e8bc445a964ccdb8"
+checksum = "eb32ddc8522ce8026eab35969400479b84f9f2c6bbf6e44533720de379f570f5"
 dependencies = [
  "affinidi-crypto",
  "affinidi-encoding",

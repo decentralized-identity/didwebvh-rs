@@ -36,6 +36,9 @@
   - CLI: a version choice when creating, an *Upgrade to v1.1* operation,
     ML-DSA-44/65 key choices, and multi-key signing for v1.1 DIDs.
   - The spec's SCID examples are tested (`tests/v1_1.rs`).
+- `generate_history --long-fragment` (v1.1 only) writes ML-DSA did:key
+  verification methods in the long `#<key>` form, to measure what the `#vm`
+  fragment saves.
 
 #### Changed (breaking)
 
@@ -61,6 +64,11 @@
 - `affinidi-secrets-resolver` ≥ 0.7.3 (`Secret::get_public_multikey`,
   `get_public_multikey_hash`) and `affinidi-encoding` ≥ 0.2.2
   (base64url ML-DSA multikeys).
+- `affinidi-data-integrity` ≥ 0.10.2. 0.10.1 wrote `mldsa44-jcs-2024`
+  `proofValue`s in base58btc instead of the base64url the W3C
+  Quantum-Resistant Cryptosuites draft requires, so v1.1 ML-DSA-44 entries
+  were non-conformant and slow to verify (base58 decoding is quadratic).
+  Proofs written as base58btc still verify.
 
 ### Release 0.10.0 — std time types; strictly increasing `versionTime` (breaking)
 
