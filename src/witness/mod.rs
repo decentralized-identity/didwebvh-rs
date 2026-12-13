@@ -72,7 +72,19 @@ impl WitnessVerifyOptions {
         &self,
         proof: &affinidi_data_integrity::DataIntegrityProof,
     ) -> Result<(), DIDWebVHError> {
-        crate::log_entry::enforce_witness_proof_shape(proof, self)
+        crate::log_entry::enforce_witness_proof_shape(proof, self, crate::Version::V1_0)
+    }
+
+    /// [`Self::check_proof_shape`] for a witness proof on an entry processed
+    /// under `version`: did:webvh v1.1 also permits `mldsa44-jcs-2024` and
+    /// `mldsa65-jcs-2024`, and requires the witness key's canonical multikey
+    /// encoding.
+    pub fn check_proof_shape_for(
+        &self,
+        proof: &affinidi_data_integrity::DataIntegrityProof,
+        version: crate::Version,
+    ) -> Result<(), DIDWebVHError> {
+        crate::log_entry::enforce_witness_proof_shape(proof, self, version)
     }
 }
 

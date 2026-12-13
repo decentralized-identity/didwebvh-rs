@@ -28,7 +28,7 @@
  */
 
 use crate::{
-    DIDWebVHError, DIDWebVHState, Multibase, Signer, create::sign_witness_proofs,
+    DIDWebVHError, DIDWebVHState, Multibase, Signer, Version, create::sign_witness_proofs,
     ensure_object_mut, log_entry::LogEntry, parameters::Parameters, url::WebVHURL,
     witness::Witnesses,
 };
@@ -119,6 +119,16 @@ pub struct UpdateDIDConfig<A: Signer = Secret, W: Signer = Secret> {
     pub state: DIDWebVHState,
     /// The signer for this update (must be an active authorization key or pre-rotation key).
     pub signing_key: A,
+    /// Further signers, each adding a proof to the entry (did:webvh v1.1
+    /// proof sets, e.g. an Ed25519 key with an ML-DSA key). v1.0 entries
+    /// take a single signer, so this must be empty for them.
+    pub additional_signing_keys: Vec<A>,
+    /// Upgrade the DID to this did:webvh version (e.g. [`Version::V1_1`],
+    /// feature `experimental-v1_1`). `None` = keep the current version.
+    /// Upgrading to v1.1 drops `updateKeys`; set
+    /// [`next_key_hashes`](Self::next_key_hashes) as well unless v1.0
+    /// pre-rotation is active.
+    pub method: Option<Version>,
     /// New DID document. `None` = keep current document.
     pub document: Option<Value>,
     /// New authorization keys. `None` = keep current.
@@ -155,6 +165,8 @@ pub struct UpdateDIDConfig<A: Signer = Secret, W: Signer = Secret> {
 pub struct UpdateDIDConfigBuilder<A: Signer = Secret, W: Signer = Secret> {
     state: Option<DIDWebVHState>,
     signing_key: Option<A>,
+    additional_signing_keys: Vec<A>,
+    method: Option<Version>,
     document: Option<Value>,
     update_keys: Option<Vec<Multibase>>,
     next_key_hashes: Option<Vec<Multibase>>,
@@ -173,6 +185,8 @@ impl<A: Signer, W: Signer> UpdateDIDConfigBuilder<A, W> {
         Self {
             state: None,
             signing_key: None,
+            additional_signing_keys: Vec::new(),
+            method: None,
             document: None,
             update_keys: None,
             next_key_hashes: None,
@@ -196,6 +210,19 @@ impl<A: Signer, W: Signer> UpdateDIDConfigBuilder<A, W> {
     /// Set the signing key for this update. Required.
     pub fn signing_key(mut self, key: A) -> Self {
         self.signing_key = Some(key);
+        self
+    }
+
+    /// Add a further signer: the entry gets one proof per signer (did:webvh
+    /// v1.1 only).
+    pub fn additional_signing_key(mut self, key: A) -> Self {
+        self.additional_signing_keys.push(key);
+        self
+    }
+
+    /// Upgrade the DID to `method` with this entry (e.g. [`Version::V1_1`]).
+    pub fn method(mut self, method: Version) -> Self {
+        self.method = Some(method);
         self
     }
 
@@ -292,6 +319,8 @@ impl<A: Signer, W: Signer> UpdateDIDConfigBuilder<A, W> {
         Ok(UpdateDIDConfig {
             state,
             signing_key,
+            additional_signing_keys: self.additional_signing_keys,
+            method: self.method,
             document: self.document,
             update_keys: self.update_keys,
             next_key_hashes: self.next_key_hashes,
@@ -427,9 +456,10 @@ pub async fn update_did<A: Signer, W: Signer>(
     let mut params = last_params;
     apply_param_overrides(&mut params, &mut config);
 
+    let signing_keys = signers(&config.signing_key, &config.additional_signing_keys);
     config
         .state
-        .create_log_entry(config.version_time, &document, &params, &config.signing_key)
+        .create_log_entry_with_signers(config.version_time, &document, &params, &signing_keys)
         .await?;
 
     // Sign witness proofs
@@ -450,6 +480,15 @@ fn apply_param_overrides<A: Signer, W: Signer>(
     params: &mut Parameters,
     config: &mut UpdateDIDConfig<A, W>,
 ) {
+    // First, so that an explicit `update_keys` below still reaches (and is
+    // refused by) the v1.1 checks rather than being silently dropped.
+    if let Some(method) = config.method.take() {
+        params.method = Some(method);
+        if method.is_v1_1_or_later() {
+            params.update_keys = None;
+            params.pre_rotation_active = false;
+        }
+    }
     if let Some(keys) = config.update_keys.take() {
         params.update_keys = Some(Arc::new(keys));
     }
@@ -528,14 +567,22 @@ async fn do_migrate<A: Signer, W: Signer>(
     let mut params = last_entry.validated_parameters.clone();
     apply_param_overrides(&mut params, &mut config);
 
+    let signing_keys = signers(&config.signing_key, &config.additional_signing_keys);
     config
         .state
-        .create_log_entry(config.version_time, &new_doc, &params, &config.signing_key)
+        .create_log_entry_with_signers(config.version_time, &new_doc, &params, &signing_keys)
         .await?;
 
     sign_new_entry_witnesses(&mut config.state, &config.witness_secrets).await?;
 
     build_result(config.state)
+}
+
+/// Every signer of the entry: `signing_key`, then `additional_signing_keys`.
+fn signers<'a, A: Signer>(signing_key: &'a A, additional: &'a [A]) -> Vec<&'a dyn Signer> {
+    std::iter::once(signing_key as &dyn Signer)
+        .chain(additional.iter().map(|k| k as &dyn Signer))
+        .collect()
 }
 
 /// Handle DID deactivation, with automatic pre-rotation teardown if needed.
@@ -547,6 +594,32 @@ async fn do_deactivate<A: Signer, W: Signer>(
         .log_entries()
         .last()
         .ok_or_else(|| DIDWebVHError::LogEntryError("No log entries exist".to_string()))?;
+
+    // did:webvh v1.1: one entry, `nextKeyHashes: []` so that no key can sign
+    // a later one (v1.1 has no updateKeys and no pre-rotation mode).
+    let v1_1 = config
+        .method
+        .or(last_entry.validated_parameters.method)
+        .unwrap_or_default()
+        .is_v1_1_or_later();
+    if v1_1 {
+        let doc = last_entry.get_state().clone();
+        let mut params = Parameters {
+            deactivated: Some(true),
+            next_key_hashes: Some(Arc::new(Vec::new())),
+            ..Default::default()
+        };
+        if let Some(method) = config.method.take() {
+            params.method = Some(method);
+        }
+        let signing_keys = signers(&config.signing_key, &config.additional_signing_keys);
+        config
+            .state
+            .create_log_entry_with_signers(config.version_time, &doc, &params, &signing_keys)
+            .await?;
+        sign_new_entry_witnesses(&mut config.state, &config.witness_secrets).await?;
+        return build_result(config.state);
+    }
 
     // If pre-rotation is active, create an intermediate entry to disable it first
     if last_entry.validated_parameters.pre_rotation_active {

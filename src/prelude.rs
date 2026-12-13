@@ -20,6 +20,7 @@ pub use crate::DIDWebVHState;
 pub use crate::Multibase;
 pub use crate::TruncationReason;
 pub use crate::ValidationReport;
+pub use crate::Version;
 #[cfg(feature = "cli")]
 pub use crate::cli_create::{
     InteractiveCreateConfig, InteractiveCreateResult, interactive_create_did,
@@ -30,7 +31,7 @@ pub use crate::cli_update::{
     interactive_update_did,
 };
 pub use crate::create::{CreateDIDConfig, create_did};
-pub use crate::did_key::generate_did_key;
+pub use crate::did_key::{generate_did_key, generate_did_key_canonical};
 pub use crate::host_policy::HostPolicy;
 pub use crate::log_entry::LogEntryMethods;
 pub use crate::parameters::Parameters;

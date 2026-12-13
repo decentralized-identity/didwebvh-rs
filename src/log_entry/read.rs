@@ -4,11 +4,8 @@
 
 use super::LogEntry;
 use crate::{
-    DIDWebVHError, Multibase, SCID_HOLDER,
-    log_entry::{
-        LogEntryMethods, log_entry_suite_for_key, resolve_proof_key, spec_1_0::LogEntry1_0,
-        spec_1_0_pre::LogEntry1_0Pre,
-    },
+    DIDWebVHError, Multibase, SCID_HOLDER, Version, key_auth,
+    log_entry::{LogEntryMethods, log_entry_suite_for_key, resolve_proof_key},
     parameters::Parameters,
 };
 use affinidi_data_integrity::VerifyOptions;
@@ -77,6 +74,10 @@ impl LogEntry {
     ) -> Result<Parameters, DIDWebVHError> {
         debug!("Verifiying LogEntry: {}", self.get_version_id());
 
+        if let LogEntry::Spec1_1(_) = self {
+            return self.verify_log_entry_v1_1(previous_log_entry, previous_parameters);
+        }
+
         // Ensure we are dealing with a signed LogEntry
         let Some(proof) = &self.get_proofs().first() else {
             return Err(DIDWebVHError::ValidationError(
@@ -143,7 +144,8 @@ impl LogEntry {
         }
 
         // Ensure the Parameters are correctly setup
-        let parameters = match self.get_parameters().validate(previous_parameters) {
+        let entry_parameters = self.get_parameters();
+        let mut parameters = match entry_parameters.validate(previous_parameters) {
             Ok(params) => params,
             Err(e) => {
                 return Err(DIDWebVHError::LogEntryError(format!(
@@ -203,16 +205,8 @@ impl LogEntry {
         }
 
         // Verify Signature
-        let verify_doc = match self {
-            LogEntry::Spec1_0(log_entry) => LogEntry::Spec1_0(LogEntry1_0 {
-                proof: Vec::new(),
-                ..log_entry.clone()
-            }),
-            LogEntry::Spec1_0Pre(log_entry) => LogEntry::Spec1_0Pre(LogEntry1_0Pre {
-                proof: Vec::new(),
-                ..log_entry.clone()
-            }),
-        };
+        let mut verify_doc = self.clone();
+        verify_doc.clear_proofs();
 
         proof
             .verify_with_public_key(
@@ -244,12 +238,193 @@ impl LogEntry {
         // Do we need to calculate the SCID for the first logEntry?
         if previous_log_entry.is_none() {
             // First LogEntry and we must validate the SCID
-            working_entry.verify_scid()?;
+            working_entry.verify_scid(None)?;
         }
+
+        // Track used keys (for a later upgrade to v1.1) and post-quantum
+        // proofs. `check_signing_key_authorized` above has already required
+        // the verificationMethod to be `did:key:<mk>#<mk>`.
+        let signer = key_auth::did_key_multikey(&proof.verification_method)?;
+        parameters.record_proof_keys(
+            &entry_parameters,
+            &[key_auth::canonical_or_raw(signer)],
+            key_auth::is_post_quantum_suite(proof.cryptosuite),
+        )?;
 
         debug!("LogEntry {} successfully verified", self.get_version_id());
 
         Ok(parameters)
+    }
+
+    /// Verifies a did:webvh v1.1 entry (draft, decentralized-identity/didwebvh
+    /// PR #325). Unlike v1.0, every proof in the `proof` array is checked:
+    ///
+    /// 1. Each proof: `assertionMethod`; a v1.1 cryptosuite that is the one
+    ///    for its key type (`eddsa-jcs-2022` / `mldsa44-jcs-2024` /
+    ///    `mldsa65-jcs-2024`); a `did:key:<mk>#<mk>` verificationMethod in
+    ///    the key type's canonical multikey encoding; a valid signature; no
+    ///    key signing twice.
+    /// 2. Parameters: [`Parameters::validate`] (no `updateKeys`, first entry
+    ///    sets `nextKeyHashes`, no downgrade, ...).
+    /// 3. Authorization: the first entry's keys are bound into the SCID (step
+    ///    5); a later entry's keys hash into the active `nextKeyHashes`; the
+    ///    entry upgrading a v1.0 DID follows §Upgrading ([`Self::authorize_v1_1_keys`]).
+    /// 4. Used keys and the post-quantum ratchet
+    ///    ([`Parameters::record_proof_keys`]).
+    /// 5. versionId / entryHash, versionTime, portability, and — for the
+    ///    first entry — the SCID computed with the signing key string as the
+    ///    `versionId` input.
+    fn verify_log_entry_v1_1(
+        &self,
+        previous_log_entry: Option<&LogEntry>,
+        previous_parameters: Option<&Parameters>,
+    ) -> Result<Parameters, DIDWebVHError> {
+        Version::V1_1.ensure_supported()?;
+
+        let proofs = self.get_proofs();
+        if proofs.is_empty() {
+            return Err(DIDWebVHError::ValidationError(
+                "Missing proof in the signed LogEntry!".to_string(),
+            ));
+        }
+
+        let mut verify_doc = self.clone();
+        verify_doc.clear_proofs();
+
+        let mut signing_keys: Vec<String> = Vec::with_capacity(proofs.len());
+        let mut has_post_quantum_proof = false;
+        for proof in proofs {
+            if proof.proof_purpose != "assertionMethod" {
+                return Err(DIDWebVHError::ValidationError(format!(
+                    "Invalid proofPurpose '{}': must be 'assertionMethod'",
+                    proof.proof_purpose
+                )));
+            }
+            if !key_auth::is_v1_1_suite(proof.cryptosuite) {
+                return Err(DIDWebVHError::ValidationError(format!(
+                    "Invalid cryptosuite {}: did:webvh:1.1 log entry proofs must use \
+                     eddsa-jcs-2022, mldsa44-jcs-2024 or mldsa65-jcs-2024",
+                    proof.cryptosuite
+                )));
+            }
+            let key = key_auth::ProofKey::from_proof(proof)?;
+            let bound_suite = key_auth::v1_1_suite_for_key(key.key_type);
+            if bound_suite != Some(proof.cryptosuite) {
+                return Err(DIDWebVHError::ValidationError(format!(
+                    "Invalid cryptosuite {}: the signing key is {:?}, which a did:webvh:1.1 \
+                     proof may sign only with {}",
+                    proof.cryptosuite,
+                    key.key_type,
+                    bound_suite.map_or_else(|| "no cryptosuite".to_string(), |s| s.to_string()),
+                )));
+            }
+            key.require_canonical()?;
+            key_auth::require_canonical_proof_value(proof)?;
+            if signing_keys.contains(&key.multikey) {
+                return Err(DIDWebVHError::ValidationError(
+                    "a key must not sign more than one proof of a log entry".to_string(),
+                ));
+            }
+            proof
+                .verify_with_public_key(
+                    &verify_doc,
+                    key.public_key_bytes.as_slice(),
+                    VerifyOptions::new(),
+                )
+                .map_err(|e| {
+                    DIDWebVHError::LogEntryError(format!("Signature verification failed: {e}"))
+                })?;
+            has_post_quantum_proof |= key_auth::is_post_quantum_suite(proof.cryptosuite);
+            signing_keys.push(key.multikey);
+        }
+
+        let entry_parameters = self.get_parameters();
+        let mut parameters = entry_parameters
+            .validate(previous_parameters)
+            .map_err(|e| {
+                DIDWebVHError::LogEntryError(format!("Failed to validate parameters: {e}"))
+            })?;
+
+        match (previous_log_entry, previous_parameters) {
+            // First entry: authorized by the SCID binding, checked below.
+            (None, _) => {}
+            (Some(_), Some(previous)) => Self::authorize_v1_1_keys(previous, &signing_keys)?,
+            (Some(_), None) => {
+                return Err(DIDWebVHError::ValidationError(
+                    "the previous entry's validated parameters are required".to_string(),
+                ));
+            }
+        }
+
+        parameters.record_proof_keys(&entry_parameters, &signing_keys, has_post_quantum_proof)?;
+
+        let mut working_entry = verify_doc;
+        working_entry.verify_version_id(previous_log_entry)?;
+        self.verify_version_time(previous_log_entry)?;
+        if let Some(previous) = previous_log_entry {
+            self.verify_portability(previous, &parameters)?;
+        }
+        if previous_log_entry.is_none() {
+            let signing_key_string = key_auth::signing_key_string(&signing_keys)?;
+            working_entry.verify_scid(Some(&signing_key_string))?;
+        }
+
+        debug!("LogEntry {} successfully verified", self.get_version_id());
+        Ok(parameters)
+    }
+
+    /// Are `signing_keys` (canonical multikeys) authorized to sign a v1.1
+    /// entry that follows an entry whose validated parameters are `previous`?
+    ///
+    /// - After a v1.1 entry: each key's hash must be in the active
+    ///   `nextKeyHashes`. An empty list authorizes nothing: updates stopped.
+    /// - Upgrading from v1.0 with pre-rotation active: the same, against the
+    ///   v1.0 `nextKeyHashes`.
+    /// - Upgrading from v1.0 without pre-rotation: each key must be in the
+    ///   active v1.0 `updateKeys` — the keys that could have signed the entry
+    ///   under v1.0.
+    pub(crate) fn authorize_v1_1_keys(
+        previous: &Parameters,
+        signing_keys: &[String],
+    ) -> Result<(), DIDWebVHError> {
+        let upgrading = !previous.method.unwrap_or_default().is_v1_1_or_later();
+        if upgrading && !previous.pre_rotation_active {
+            for key in signing_keys {
+                if !previous
+                    .active_update_keys
+                    .iter()
+                    .any(|k| k.as_str() == key)
+                {
+                    return Err(DIDWebVHError::ValidationError(format!(
+                        "Signing key ({key}) is not in the active v1.0 updateKeys, so it cannot \
+                         sign the entry upgrading the DID to did:webvh:1.1"
+                    )));
+                }
+            }
+            return Ok(());
+        }
+
+        let hashes = match &previous.next_key_hashes {
+            Some(hashes) if !hashes.is_empty() => hashes,
+            _ => {
+                return Err(DIDWebVHError::ValidationError(
+                    "no key is authorized to sign this entry: the active nextKeyHashes is empty \
+                     (updates to the DID have been stopped)"
+                        .to_string(),
+                ));
+            }
+        };
+        for key in signing_keys {
+            let hash = key_auth::key_hash(key);
+            if !hashes.iter().any(|h| h.as_str() == hash) {
+                warn!("Signing key {key} is not authorized");
+                return Err(DIDWebVHError::ValidationError(format!(
+                    "Signing key ({key}) is not authorized: its hash ({hash}) is not in the \
+                     active nextKeyHashes"
+                )));
+            }
+        }
+        Ok(())
     }
 
     /// Ensures that the signing key exists in the currently aothorized keys
@@ -410,8 +585,13 @@ impl LogEntry {
         Ok(())
     }
 
-    /// Verifies that the SCID is correct for the first log entry
-    fn verify_scid(&mut self) -> Result<(), DIDWebVHError> {
+    /// Verifies that the SCID is correct for the first log entry.
+    ///
+    /// The `versionId` input to the SCID is the literal `{SCID}` for a v1.0
+    /// entry (`signing_key_string` = `None`) and the signing key string for a
+    /// v1.1 entry: the sorted, space-joined multikeys of every key that
+    /// signed it, so the SCID binds who created the DID.
+    fn verify_scid(&mut self, signing_key_string: Option<&str>) -> Result<(), DIDWebVHError> {
         self.set_version_id(SCID_HOLDER);
 
         let scid = self
@@ -426,18 +606,24 @@ impl LogEntry {
             DIDWebVHError::LogEntryError(format!("Failed to serialize log entry: {e}"))
         })?;
 
-        let scid_entry: LogEntry = match self {
-            LogEntry::Spec1_0(_) => LogEntry::Spec1_0(
-                serde_json::from_str(&temp.replace(&scid, SCID_HOLDER)).map_err(|e| {
-                    DIDWebVHError::LogEntryError(format!("Failed to deserialize log entry: {e}"))
-                })?,
-            ),
-            LogEntry::Spec1_0Pre(_) => LogEntry::Spec1_0Pre(
-                serde_json::from_str(&temp.replace(&scid, SCID_HOLDER)).map_err(|e| {
-                    DIDWebVHError::LogEntryError(format!("Failed to deserialize log entry: {e}"))
-                })?,
-            ),
+        let replaced = temp.replace(&scid, SCID_HOLDER);
+        let parse_err = |e: serde_json::Error| {
+            DIDWebVHError::LogEntryError(format!("Failed to deserialize log entry: {e}"))
         };
+        let mut scid_entry: LogEntry = match self {
+            LogEntry::Spec1_0(_) => {
+                LogEntry::Spec1_0(serde_json::from_str(&replaced).map_err(parse_err)?)
+            }
+            LogEntry::Spec1_0Pre(_) => {
+                LogEntry::Spec1_0Pre(serde_json::from_str(&replaced).map_err(parse_err)?)
+            }
+            LogEntry::Spec1_1(_) => {
+                LogEntry::Spec1_1(serde_json::from_str(&replaced).map_err(parse_err)?)
+            }
+        };
+        if let Some(signing_key_string) = signing_key_string {
+            scid_entry.set_version_id(signing_key_string);
+        }
 
         let verify_scid = scid_entry.generate_first_scid()?;
         if scid != verify_scid {

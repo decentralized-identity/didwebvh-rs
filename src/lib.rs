@@ -39,6 +39,7 @@ pub mod create;
 pub mod did_key;
 pub mod did_web;
 pub mod host_policy;
+pub(crate) mod key_auth;
 pub mod log_entry;
 /// Manages per-entry validation state during DID log processing.
 pub mod log_entry_state;
@@ -85,6 +86,19 @@ pub enum Version {
     /// Pre 1.0 ratification, there was a change in how Parameters were reset
     /// Null values vs. empty arrays
     V1_0Pre,
+
+    /// did:webvh v1.1 — **draft** (decentralized-identity/didwebvh PR #325).
+    ///
+    /// Removes `updateKeys`: the keys that sign the first entry are bound into
+    /// the SCID, and every later key is authorized by its hash in the active
+    /// `nextKeyHashes`. Adds the ML-DSA-44/65 cryptosuites and the rule that
+    /// once an entry has a post-quantum proof every later entry has one.
+    ///
+    /// The variant always exists so that code matching on [`Version`]
+    /// compiles the same with and without the `experimental-v1_1` feature,
+    /// but without the feature `did:webvh:1.1` does not parse
+    /// ([`Version::try_from`] fails) and no 1.1 entry is created or accepted.
+    V1_1,
 }
 
 impl fmt::Display for Version {
@@ -92,6 +106,7 @@ impl fmt::Display for Version {
         match self {
             Version::V1_0 => write!(f, "did:webvh:1.0"),
             Version::V1_0Pre => write!(f, "did:webvh:1.0"),
+            Version::V1_1 => write!(f, "did:webvh:1.1"),
         }
     }
 }
@@ -102,6 +117,12 @@ impl TryFrom<&str> for Version {
     fn try_from(value: &str) -> Result<Self, Self::Error> {
         match value {
             "did:webvh:1.0" => Ok(Version::V1_0),
+            #[cfg(feature = "experimental-v1_1")]
+            "did:webvh:1.1" => Ok(Version::V1_1),
+            #[cfg(not(feature = "experimental-v1_1"))]
+            "did:webvh:1.1" => Err("did:webvh:1.1 is not supported by this build (enable the \
+                 `experimental-v1_1` feature)"
+                .to_string()),
             _ => Err(format!("Invalid WebVH Version: {value}")),
         }
     }
@@ -113,12 +134,47 @@ impl Version {
         match self {
             Version::V1_0Pre => 1.0, // Considered to be 1.0
             Version::V1_0 => 1.0,
+            Version::V1_1 => 1.1,
         }
+    }
+
+    /// Does this build support creating and verifying entries of this
+    /// version? `V1_1` needs the `experimental-v1_1` feature.
+    pub fn is_supported(&self) -> bool {
+        match self {
+            Version::V1_0 | Version::V1_0Pre => true,
+            Version::V1_1 => cfg!(feature = "experimental-v1_1"),
+        }
+    }
+
+    /// Errors unless [`Self::is_supported`].
+    pub(crate) fn ensure_supported(&self) -> Result<(), DIDWebVHError> {
+        if self.is_supported() {
+            Ok(())
+        } else {
+            Err(DIDWebVHError::LogEntryError(format!(
+                "{self} is not supported by this build (enable the `experimental-v1_1` feature)"
+            )))
+        }
+    }
+
+    /// Is this a version whose entries follow the v1.1 key model (no
+    /// `updateKeys`, SCID-bound genesis keys, `nextKeyHashes` authorization)?
+    pub(crate) fn is_v1_1_or_later(&self) -> bool {
+        self.as_f32() >= 1.1
     }
 }
 
 /// Magic string used for first LogEntry
 pub const SCID_HOLDER: &str = "{SCID}";
+
+/// A checked signer of a new log entry: its canonical multikey and, for a
+/// v1.1 entry, the cryptosuite its proof must use (`None` keeps the v1.0
+/// default selection).
+struct SignerKey {
+    multikey: String,
+    cryptosuite: Option<affinidi_data_integrity::crypto_suites::CryptoSuite>,
+}
 
 /// Helper to safely get a mutable reference to a JSON object map.
 pub(crate) fn ensure_object_mut(
@@ -477,12 +533,77 @@ impl DIDWebVHState {
         parameters: &Parameters,
         signing_key: &dyn Signer,
     ) -> Result<&LogEntryState, DIDWebVHError> {
+        self.create_log_entry_with_signers(version_time, document, parameters, &[signing_key])
+            .await
+    }
+
+    /// [`create_log_entry`](Self::create_log_entry) signed by several keys —
+    /// a Data Integrity proof set, one proof per key.
+    ///
+    /// - **did:webvh v1.0** entries take exactly one signer.
+    /// - **did:webvh v1.1** (feature `experimental-v1_1`) entries take one or
+    ///   more, for example an Ed25519 key and an ML-DSA key. On the first
+    ///   entry the signers *are* the DID's creators: their sorted multikeys
+    ///   are bound into the SCID, and that exact set must sign it. On a later
+    ///   entry each signer's hash must be in the active `nextKeyHashes` (or,
+    ///   on the entry upgrading a v1.0 DID, as §Upgrading defines). Each
+    ///   signer's `verification_method()` must be `did:key:<mk>#<mk>` with
+    ///   `<mk>` in its key type's canonical encoding — base64url for ML-DSA
+    ///   (see [`did_key::generate_did_key_canonical`]).
+    ///
+    /// The version is `parameters.method`, else the previous entry's
+    /// (`did:webvh:1.0` for a new DID). Set `parameters.method` to
+    /// [`Version::V1_1`] to create a v1.1 DID or to upgrade a v1.0 one.
+    pub async fn create_log_entry_with_signers(
+        &mut self,
+        version_time: Option<SystemTime>,
+        document: &Value,
+        parameters: &Parameters,
+        signing_keys: &[&dyn Signer],
+    ) -> Result<&LogEntryState, DIDWebVHError> {
         let previous_time = self.log_entries.last().map(|e| e.get_version_time());
         let version_time = next_version_time(version_time, previous_time).await?;
         let last_log_entry = self.log_entries.last();
 
-        // Ensure that the signing key is valid
-        Self::check_signing_key(last_log_entry, parameters, signing_key)?;
+        // Which version is this entry created under?
+        let webvh_version = match last_log_entry {
+            Some(last) => {
+                let previous_version = last.get_webvh_version();
+                let this_version = parameters.method.unwrap_or(previous_version);
+                if this_version.as_f32() < previous_version.as_f32() {
+                    return Err(DIDWebVHError::LogEntryError(format!(
+                        "This LogEntry WebVH Version ({this_version}) must be equal or higher \
+                         than the previous LogEntry version ({previous_version})"
+                    )));
+                }
+                this_version
+            }
+            None => parameters.method.unwrap_or_default(),
+        };
+        if webvh_version.as_f32() < 1.0 {
+            return Err(DIDWebVHError::LogEntryError(
+                "WebVH Version must be 1.0 or higher".to_string(),
+            ));
+        }
+        webvh_version.ensure_supported()?;
+
+        // Ensure that the signing keys are valid and authorized
+        let signers = if webvh_version.is_v1_1_or_later() {
+            Self::check_signing_keys_v1_1(last_log_entry, signing_keys)?
+        } else {
+            let [signing_key] = signing_keys else {
+                return Err(DIDWebVHError::LogEntryError(format!(
+                    "a {webvh_version} log entry is signed by exactly one key, got {}",
+                    signing_keys.len()
+                )));
+            };
+            Self::check_signing_key(last_log_entry, parameters, *signing_key)?;
+            let multikey = Self::extract_multibase_from_vm(signing_key.verification_method())?;
+            vec![SignerKey {
+                multikey: key_auth::canonical_or_raw(multikey),
+                cryptosuite: None,
+            }]
+        };
 
         // `updateKeys` on a deactivation entry is SHOULD be empty per
         // didwebvh 1.0 §Deactivate, not MUST. Accept any value.
@@ -495,25 +616,8 @@ impl DIDWebVHState {
                 last_log_entry.validated_parameters
             );
 
-            // Ensure correct webvh version is being used
-            let webvh_version = if let Some(this_version) = parameters.method {
-                if this_version.as_f32() < 1.0 {
-                    return Err(DIDWebVHError::LogEntryError(
-                        "WebVH Version must be 1.0 or higher".to_string(),
-                    ));
-                } else if this_version.as_f32() < last_log_entry.get_webvh_version().as_f32() {
-                    return Err(DIDWebVHError::LogEntryError(format!(
-                        "This LogEntry WebVH Version ({}) must be equal or higher than the previous LogEntry version ({})",
-                        this_version.as_f32(),
-                        last_log_entry.get_webvh_version().as_f32()
-                    )));
-                } else {
-                    this_version
-                }
-            } else {
-                Version::default()
-            };
-
+            let mut parameters = parameters.clone();
+            parameters.method = Some(webvh_version);
             LogEntry::create(
                 last_log_entry.get_version_id().to_string(),
                 version_time.clone(),
@@ -525,27 +629,30 @@ impl DIDWebVHState {
         } else {
             // First LogEntry so we need to set up a few things first
             // Ensure SCID field is set correctly
-
-            // Ensure correct webvh version is being used
-            let webvh_version = if let Some(this_version) = parameters.method {
-                if this_version.as_f32() < 1.0 {
-                    return Err(DIDWebVHError::LogEntryError(
-                        "WebVH Version must be 1.0 or higher".to_string(),
-                    ));
-                } else {
-                    this_version
-                }
-            } else {
-                Version::default()
-            };
             let mut parameters = parameters.clone();
             parameters.scid = Some(Arc::new(SCID_HOLDER.to_string()));
-            parameters.method = Some(Version::default());
+            parameters.method = Some(webvh_version);
+            if webvh_version.is_v1_1_or_later() && parameters.update_keys.is_some() {
+                return Err(DIDWebVHError::parameter(
+                    "updateKeys",
+                    "is not used in did:webvh:1.1: the keys that sign the first entry are \
+                     bound into the SCID",
+                ));
+            }
+
+            // The `versionId` input to the SCID: the literal `{SCID}` in
+            // v1.0; in v1.1 the signing key string, which binds the
+            // creators' keys into the SCID.
+            let scid_version_id = if webvh_version.is_v1_1_or_later() {
+                let multikeys: Vec<String> = signers.iter().map(|k| k.multikey.clone()).collect();
+                key_auth::signing_key_string(&multikeys)?
+            } else {
+                SCID_HOLDER.to_string()
+            };
 
             let log_entry = LogEntry::create(
-                SCID_HOLDER.to_string(),
+                scid_version_id,
                 version_time.clone(),
-                // Only use the difference of the parameters
                 parameters,
                 document.clone(),
                 webvh_version,
@@ -561,10 +668,14 @@ impl DIDWebVHState {
                 ))
             })?;
 
-            LogEntry::from_string_to_known_version(
+            let mut entry = LogEntry::from_string_to_known_version(
                 &le_str.replace(SCID_HOLDER, &scid),
                 webvh_version,
-            )?
+            )?;
+            // The SCID is the predecessor versionId of the first entry. (In
+            // v1.0 the replacement above already did this.)
+            entry.set_version_id(&scid);
+            entry
         };
 
         // Create the entry hash for this Log Entry
@@ -576,42 +687,65 @@ impl DIDWebVHState {
 
         let new_params = new_entry.get_parameters();
 
-        let validated_parameters = if let Some(last_entry) = last_log_entry {
+        let mut validated_parameters = if let Some(last_entry) = last_log_entry {
             // NOT first LogEntry
             // Increment the version-id
             let current_id = last_entry.get_version_number();
             new_entry.set_version_id(&[&(current_id + 1).to_string(), "-", &entry_hash].concat());
-            self.meta_last_ts = new_entry.get_version_time_string();
             new_params.validate(Some(&last_entry.validated_parameters))?
         } else {
             // First LogEntry
             new_entry.set_version_id(&["1-", &entry_hash].concat());
+            new_params.validate(None)?
+        };
+
+        // Used keys and the post-quantum ratchet — refused here, before
+        // signing, rather than by the resolver afterwards.
+        let signer_multikeys: Vec<String> = signers.iter().map(|k| k.multikey.clone()).collect();
+        let has_post_quantum_proof = signers
+            .iter()
+            .any(|k| k.cryptosuite.is_some_and(key_auth::is_post_quantum_suite));
+        validated_parameters.record_proof_keys(
+            &new_params,
+            &signer_multikeys,
+            has_post_quantum_proof,
+        )?;
+
+        // Generate the proofs for the log entry. Every proof signs the entry
+        // without proofs, so they are made before any is added.
+        let mut proofs = Vec::with_capacity(signing_keys.len());
+        for (signing_key, signer) in signing_keys.iter().zip(&signers) {
+            let options = match signer.cryptosuite {
+                Some(suite) => SignOptions::new().with_cryptosuite(suite),
+                None => SignOptions::new(),
+            };
+            let proof = DataIntegrityProof::sign(&new_entry, *signing_key, options)
+                .await
+                .map_err(|e| {
+                    DIDWebVHError::SCIDError(format!(
+                        "Couldn't generate Data Integrity Proof for LogEntry. Reason: {e}"
+                    ))
+                })?;
+            proofs.push(proof);
+        }
+        for proof in proofs {
+            new_entry.add_proof(proof);
+        }
+
+        // Only now that the entry is complete does this state change.
+        if last_log_entry.is_some() {
+            self.meta_last_ts = new_entry.get_version_time_string();
+        } else {
             let scid = new_entry
                 .get_scid()
                 .ok_or_else(|| {
                     DIDWebVHError::LogEntryError("First LogEntry does not have a SCID!".to_string())
                 })?
                 .to_string();
-
-            let validated_parameters = new_params.validate(None)?;
-            //let mut validated_params = new_entry.get_parameters();
-            //validated_params.active_witness = validated_params.witness.clone();
             self.meta_first_ts = new_entry.get_version_time_string().to_string();
             self.meta_last_ts = self.meta_first_ts.clone();
-            self.scid = scid.to_string();
-            validated_parameters
-        };
-
-        // Generate the proof for the log entry
-        let proof = DataIntegrityProof::sign(&new_entry, signing_key, SignOptions::new())
-            .await
-            .map_err(|e| {
-                DIDWebVHError::SCIDError(format!(
-                    "Couldn't generate Data Integrity Proof for LogEntry. Reason: {e}"
-                ))
-            })?;
-
-        new_entry.add_proof(proof);
+            self.scid = scid;
+        }
 
         let id_number = new_entry.get_version_id_fields()?.0;
 
@@ -627,6 +761,56 @@ impl DIDWebVHState {
                 "INTERNAL Error. Successfully created LogEntry, but can not find it!".to_string(),
             )
         })
+    }
+
+    /// Checks the signers of a did:webvh v1.1 entry and returns their
+    /// canonical multikeys and cryptosuites. See
+    /// [`Self::create_log_entry_with_signers`] for the rules.
+    fn check_signing_keys_v1_1(
+        previous_log_entry: Option<&LogEntryState>,
+        signing_keys: &[&dyn Signer],
+    ) -> Result<Vec<SignerKey>, DIDWebVHError> {
+        if signing_keys.is_empty() {
+            return Err(DIDWebVHError::LogEntryError(
+                "a did:webvh:1.1 log entry needs at least one signing key".to_string(),
+            ));
+        }
+        let mut signers: Vec<SignerKey> = Vec::with_capacity(signing_keys.len());
+        for signing_key in signing_keys {
+            let vm = signing_key.verification_method();
+            let key = key_auth::ProofKey::from_verification_method(vm).map_err(|e| {
+                DIDWebVHError::LogEntryError(format!("signing key ({vm}) is not usable: {e}"))
+            })?;
+            let Some(suite) = key_auth::v1_1_suite_for_key(key.key_type) else {
+                return Err(DIDWebVHError::LogEntryError(format!(
+                    "a {:?} key cannot sign a did:webvh:1.1 entry (Ed25519, ML-DSA-44 and \
+                     ML-DSA-65 can)",
+                    key.key_type
+                )));
+            };
+            key.require_canonical().map_err(|e| {
+                DIDWebVHError::LogEntryError(format!(
+                    "{e}. Generate the key with did_key::generate_did_key_canonical, or set the \
+                     signer's id from Secret::get_public_multikey"
+                ))
+            })?;
+            if signers.iter().any(|s| s.multikey == key.multikey) {
+                return Err(DIDWebVHError::LogEntryError(
+                    "the same key is given twice; a key signs at most one proof of an entry"
+                        .to_string(),
+                ));
+            }
+            signers.push(SignerKey {
+                multikey: key.multikey,
+                cryptosuite: Some(suite),
+            });
+        }
+        if let Some(previous) = previous_log_entry {
+            let multikeys: Vec<String> = signers.iter().map(|k| k.multikey.clone()).collect();
+            LogEntry::authorize_v1_1_keys(&previous.validated_parameters, &multikeys)
+                .map_err(|e| DIDWebVHError::ParametersError(e.to_string()))?;
+        }
+        Ok(signers)
     }
 
     /// Gets a specific LogEntry based on versionId, versionTime, or versionNumber
@@ -700,6 +884,7 @@ impl DIDWebVHState {
                 .as_deref()
                 .cloned(),
             watchers: log_entry.validated_parameters.watchers.as_deref().cloned(),
+            updatable: !self.deactivated && log_entry.validated_parameters.is_updatable(),
         }
     }
 
@@ -740,6 +925,9 @@ impl DIDWebVHState {
     /// Rotate the DID's update keys, creating a new log entry.
     ///
     /// The current document is preserved; only the `update_keys` parameter changes.
+    ///
+    /// did:webvh v1.0 only: v1.1 has no `updateKeys` — use
+    /// [`rotate_next_key_hashes`](Self::rotate_next_key_hashes).
     pub async fn rotate_keys(
         &mut self,
         new_keys: Vec<Multibase>,
@@ -752,21 +940,81 @@ impl DIDWebVHState {
             .await
     }
 
+    /// Commit to the keys that may sign the next entries of a did:webvh v1.1
+    /// DID, creating a new log entry signed by `signing_keys`.
+    ///
+    /// `new_hashes` are `nextKeyHashes` values (see
+    /// `Secret::get_public_multikey_hash`). None may be the hash of a key
+    /// that has already signed an entry. Once this entry is published, keys
+    /// not in `new_hashes` can never sign again.
+    pub async fn rotate_next_key_hashes(
+        &mut self,
+        new_hashes: Vec<Multibase>,
+        signing_keys: &[&dyn Signer],
+    ) -> Result<&LogEntryState, DIDWebVHError> {
+        let mut params = self.current_parameters()?;
+        let doc = self.current_document()?;
+        params.next_key_hashes = Some(Arc::new(new_hashes));
+        self.create_log_entry_with_signers(None, &doc, &params, signing_keys)
+            .await
+    }
+
+    /// Upgrade a did:webvh v1.0 DID to v1.1 (feature `experimental-v1_1`),
+    /// creating the upgrading entry.
+    ///
+    /// The signers must be authorized under the v1.0 rules: in the active
+    /// `updateKeys`, or — if pre-rotation was active — hashed in the active
+    /// `nextKeyHashes`. `next_key_hashes` commits to the keys that may sign
+    /// the following entries; it is required (non-empty) when v1.0
+    /// pre-rotation was not active, and may be `None` to keep the v1.0
+    /// `nextKeyHashes` otherwise. The SCID does not change.
+    pub async fn upgrade_to_v1_1(
+        &mut self,
+        next_key_hashes: Option<Vec<Multibase>>,
+        signing_keys: &[&dyn Signer],
+    ) -> Result<&LogEntryState, DIDWebVHError> {
+        let mut params = self.current_parameters()?;
+        let doc = self.current_document()?;
+        params.method = Some(Version::V1_1);
+        params.update_keys = None;
+        params.pre_rotation_active = false;
+        if let Some(hashes) = next_key_hashes {
+            params.next_key_hashes = Some(Arc::new(hashes));
+        }
+        self.create_log_entry_with_signers(None, &doc, &params, signing_keys)
+            .await
+    }
+
     /// Deactivate the DID, creating a final log entry.
     ///
     /// Sets `deactivated: true` and clears `update_keys`, matching the
     /// SHOULD recommendation in didwebvh 1.0 §Deactivate. The resolver
     /// accepts deactivation entries with non-empty `update_keys` too, but
-    /// this writer takes the recommended path.
+    /// this writer takes the recommended path. Under did:webvh v1.1, which
+    /// has no `updateKeys`, it sets `nextKeyHashes` to `[]` instead, so no
+    /// key can sign a later entry.
     pub async fn deactivate(
         &mut self,
         signing_key: &dyn Signer,
     ) -> Result<&LogEntryState, DIDWebVHError> {
+        self.deactivate_with_signers(&[signing_key]).await
+    }
+
+    /// [`deactivate`](Self::deactivate) signed by several keys (did:webvh
+    /// v1.1 proof set).
+    pub async fn deactivate_with_signers(
+        &mut self,
+        signing_keys: &[&dyn Signer],
+    ) -> Result<&LogEntryState, DIDWebVHError> {
         let mut params = self.current_parameters()?;
         let doc = self.current_document()?;
         params.deactivated = Some(true);
-        params.update_keys = Some(Arc::new(vec![]));
-        self.create_log_entry(None, &doc, &params, signing_key)
+        if params.method.unwrap_or_default().is_v1_1_or_later() {
+            params.next_key_hashes = Some(Arc::new(vec![]));
+        } else {
+            params.update_keys = Some(Arc::new(vec![]));
+        }
+        self.create_log_entry_with_signers(None, &doc, &params, signing_keys)
             .await
     }
 
