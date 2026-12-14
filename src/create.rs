@@ -251,13 +251,15 @@ impl CreateDIDResult {
     }
 }
 
-/// Validate that a signer's verification method is in the expected `did:key:{mb}#{mb}` format.
+/// Validate that a signer's verification method is a did:key verification
+/// method: `did:key:{mb}#{mb}`, or `did:key:{mb}#vm` for ML-DSA / SLH-DSA.
 fn validate_did_key_vm(vm: &str) -> Result<(), DIDWebVHError> {
-    if !vm.starts_with("did:key:") || !vm.contains('#') {
-        return Err(DIDWebVHError::LogEntryError(format!(
-            "Signer verification_method '{vm}' must be in 'did:key:{{mb}}#{{mb}}' format"
-        )));
-    }
+    crate::did_key::vm_multikey(vm).map_err(|e| {
+        DIDWebVHError::LogEntryError(format!(
+            "Signer verification_method '{vm}' must be in 'did:key:{{mb}}#{{mb}}' \
+             (or 'did:key:{{mb}}#vm' for ML-DSA / SLH-DSA) format: {e}"
+        ))
+    })?;
     Ok(())
 }
 

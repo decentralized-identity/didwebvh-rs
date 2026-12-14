@@ -265,21 +265,22 @@ impl LogEntry {
             return false;
         }
 
-        // The proof's verificationMethod must be exactly `did:key:{mb}#{mb}` for an
-        // authorized multibase `{mb}`. Signature verification later decodes the public
-        // key from the DID *body* (before `#`) via `resolve_did_key`, so checking only
-        // the fragment would let `did:key:<attacker>#<authorized>` pass authorization
-        // here while verifying against the attacker's key — a full forgery.
-        let Some((did, fragment)) = proof_key.split_once('#') else {
+        // The proof's verificationMethod must be the did:key verification method of
+        // an authorized key `{mb}`: `did:key:{mb}#{mb}`, or `did:key:{mb}#vm` for
+        // ML-DSA / SLH-DSA (w3c-ccg/did-key-spec#78). Signature verification later
+        // decodes the public key from the DID *body* (before `#`) via
+        // `resolve_did_key`, so authorization is decided on the body too: checking
+        // the fragment would let `did:key:<attacker>#<authorized>` pass
+        // authorization here while verifying against the attacker's key — a full
+        // forgery. `vm_multikey` refuses a fragment that isn't the spec's.
+        let Ok(body) = crate::did_key::vm_multikey(proof_key) else {
             return false;
         };
-        let Some(body) = did.strip_prefix("did:key:") else {
-            return false;
-        };
-        if body != fragment {
-            return false;
-        }
-        authorized_keys.iter().any(|f| f.as_str() == body)
+        // A post-quantum update key may be held in either encoding.
+        let forms = crate::did_key::key_string_forms(body);
+        authorized_keys
+            .iter()
+            .any(|k| forms.iter().any(|f| f.as_str() == k.as_str()))
     }
 
     /// Checks the version ID of a LogEntry against the previous LogEntry
@@ -940,6 +941,47 @@ mod tests {
         assert!(!LogEntry::check_signing_key_authorized(
             &Arc::new(authorized_keys),
             &format!("did:key:{authorized}#{attacker}"),
+        ));
+    }
+
+    /// A post-quantum key's verificationMethod is `did:key:u…#vm`
+    /// (w3c-ccg/did-key-spec#78). It is authorized by its update key in either
+    /// encoding; the pre-#78 `#u…` fragment still is; any other fragment, a `z`
+    /// ML-DSA did:key, or another key's body is not.
+    #[test]
+    fn test_authorized_post_quantum_vm_fragment() {
+        use affinidi_encoding::{ML_DSA_44_PUB, encode_multikey, encode_multikey_canonical};
+        let u = encode_multikey_canonical(ML_DSA_44_PUB, &[7u8; 1312]);
+        let z = encode_multikey(ML_DSA_44_PUB, &[7u8; 1312]);
+        let other = encode_multikey_canonical(ML_DSA_44_PUB, &[8u8; 1312]);
+        for held in [&u, &z] {
+            let keys = Arc::new(vec![Multibase::new(held.as_str())]);
+            assert!(LogEntry::check_signing_key_authorized(
+                &keys,
+                &format!("did:key:{u}#vm")
+            ));
+            assert!(LogEntry::check_signing_key_authorized(
+                &keys,
+                &format!("did:key:{u}#{u}")
+            ));
+            assert!(!LogEntry::check_signing_key_authorized(
+                &keys,
+                &format!("did:key:{u}#key-0")
+            ));
+            assert!(!LogEntry::check_signing_key_authorized(
+                &keys,
+                &format!("did:key:{z}#vm")
+            ));
+            assert!(!LogEntry::check_signing_key_authorized(
+                &keys,
+                &format!("did:key:{other}#vm")
+            ));
+        }
+        // `#vm` is not a classical key's fragment.
+        let ed = "z6Mkr46vzpmne5FJTE1TgRHrWkoc5j9Kb1suMYtxkdvgMu15";
+        assert!(!LogEntry::check_signing_key_authorized(
+            &Arc::new(vec![Multibase::new(ed)]),
+            &format!("did:key:{ed}#vm")
         ));
     }
 

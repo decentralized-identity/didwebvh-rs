@@ -518,7 +518,9 @@ impl Signer for MyKmsSigner {
     }
 
     fn verification_method(&self) -> &str {
-        // Must be "did:key:{multibase}#{multibase}" format
+        // Must be the key's did:key verification method:
+        // "did:key:{multibase}#{multibase}", or "did:key:u...#vm" for an
+        // ML-DSA / SLH-DSA key (w3c-ccg/did-key-spec#78)
         "did:key:z6Mk...#z6Mk..."
     }
 
