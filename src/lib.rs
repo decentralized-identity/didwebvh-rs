@@ -800,16 +800,16 @@ impl DIDWebVHState {
             .map_err(|e| DIDWebVHError::DIDError(format!("Failed to deserialize state: {e}")))
     }
 
-    /// Extract the multibase key fragment from a verification method URI.
-    /// E.g. `"did:key:z6Mk...#z6Mk..."` → `"z6Mk..."` (the part after `#`).
+    /// Extract the multibase key a did:key verification method names, from
+    /// the DID (not the fragment, which is `vm` for ML-DSA / SLH-DSA).
+    /// E.g. `"did:key:z6Mk...#z6Mk..."` → `"z6Mk..."`, `"did:key:u...#vm"` →
+    /// `"u..."`.
     fn extract_multibase_from_vm(vm: &str) -> Result<&str, DIDWebVHError> {
-        vm.split_once('#')
-            .map(|(_, fragment)| fragment)
-            .ok_or_else(|| {
-                DIDWebVHError::LogEntryError(format!(
-                    "verification_method '{vm}' must contain '#' with multibase key"
-                ))
-            })
+        crate::did_key::vm_multikey(vm).map_err(|e| {
+            DIDWebVHError::LogEntryError(format!(
+                "verification_method '{vm}' must be a did:key verification method: {e}"
+            ))
+        })
     }
 
     /// Validates that `signing_key` is authorized to sign a log entry.
@@ -834,15 +834,25 @@ impl DIDWebVHState {
 
         let vm = signing_key.verification_method();
         let multibase = Self::extract_multibase_from_vm(vm)?;
+        // A post-quantum key's update key or committed hash may use either of
+        // its encodings (`u` or `z`); either names this key.
+        let forms = crate::did_key::key_string_forms(multibase);
 
         if let Some(previous) = previous_log_entry {
             if previous.validated_parameters.pre_rotation_active {
                 //Check if signing key exists in the previous verified LogEntry NextKeyHashes
                 if let Some(hashes) = &previous.validated_parameters.next_key_hashes {
-                    let key_hash = Secret::base58_hash_string(multibase).map_err(|e| {
-                        DIDWebVHError::LogEntryError(format!("signing_key isn't valid: {e}"))
-                    })?;
-                    if !hashes.iter().any(|h| h.as_str() == key_hash) {
+                    let key_hashes = forms
+                        .iter()
+                        .map(|f| Secret::base58_hash_string(f))
+                        .collect::<Result<Vec<_>, _>>()
+                        .map_err(|e| {
+                            DIDWebVHError::LogEntryError(format!("signing_key isn't valid: {e}"))
+                        })?;
+                    if !hashes
+                        .iter()
+                        .any(|h| key_hashes.iter().any(|k| h.as_str() == k))
+                    {
                         return Err(DIDWebVHError::ParametersError(format!(
                             "Signing key ID {multibase} does not match any next key hashes {:#?}",
                             previous.get_active_update_keys()
@@ -859,7 +869,7 @@ impl DIDWebVHState {
                 if !previous
                     .get_active_update_keys()
                     .iter()
-                    .any(|k| k.as_str() == multibase)
+                    .any(|k| forms.iter().any(|f| f.as_str() == k.as_str()))
                 {
                     return Err(DIDWebVHError::ParametersError(format!(
                         "Signing key ID {multibase} does not match any updateKey {:#?}",
@@ -870,7 +880,10 @@ impl DIDWebVHState {
         } else {
             // This is the first LogEntry, thus update_keys must exist
             if let Some(keys) = &parameters.update_keys {
-                if !keys.iter().any(|k| k.as_str() == multibase) {
+                if !keys
+                    .iter()
+                    .any(|k| forms.iter().any(|f| f.as_str() == k.as_str()))
+                {
                     return Err(DIDWebVHError::ParametersError(format!(
                         "Signing key ID {multibase} does not match any updateKey {keys:#?}",
                     )));

@@ -75,8 +75,13 @@ impl WitnessProofCollection {
         // For each witness, check if there is a proof available
         let mut valid_proofs = 0;
         for w in witness_nodes {
+            // The spec verification method, then the pre-did-key-spec#78
+            // `#{mb}` form of a post-quantum witness key.
             let did_key_vm = w.as_did_key();
-            let Some((proof_version_id, oldest_id, proof)) = self.witness_version.get(&did_key_vm)
+            let Some((proof_version_id, oldest_id, proof)) = self
+                .witness_version
+                .get(&did_key_vm)
+                .or_else(|| self.witness_version.get(&w.as_legacy_did_key()))
             else {
                 // No proof available for this witness, threshold will catch if too few proofs
                 debug!("No Witness proofs exist for witness ({})", w.id);

@@ -193,11 +193,34 @@ fn hash_param(key: &Secret) -> Arc<Vec<Multibase>> {
     )])
 }
 
+/// `key_param` with the key in the base64url (`u`) encoding did:key uses.
+fn key_param_u(key: &Secret) -> Arc<Vec<Multibase>> {
+    Arc::new(vec![Multibase::new(key.get_public_multikey().unwrap())])
+}
+
+/// `hash_param` over the base64url (`u`) encoding of the key.
+fn hash_param_u(key: &Secret) -> Arc<Vec<Multibase>> {
+    Arc::new(vec![Multibase::new(
+        Secret::base58_hash_string(&key.get_public_multikey().unwrap()).unwrap(),
+    )])
+}
+
 /// Creates a log whose every proof uses `key_type`'s suite: a genesis entry
 /// committing to the next key's hash, a pre-rotated key rotation that also
 /// changes the document, and a document update under the rotated key — then
 /// validates the whole log from scratch.
 async fn create_update_pre_rotate_and_validate(key_type: KeyType, suite: CryptoSuite) {
+    create_update_pre_rotate_and_validate_with(key_type, suite, key_param, hash_param).await;
+}
+
+/// [`create_update_pre_rotate_and_validate`] with the update keys and next
+/// key hashes written by `key_param` and `hash_param`.
+async fn create_update_pre_rotate_and_validate_with(
+    key_type: KeyType,
+    suite: CryptoSuite,
+    key_param: fn(&Secret) -> Arc<Vec<Multibase>>,
+    hash_param: fn(&Secret) -> Arc<Vec<Multibase>>,
+) {
     let base_time = SystemTime::now() - Duration::from_secs(100);
     let (_, k1) = generate_did_key(key_type).expect("generate K1");
     let (_, k2) = generate_did_key(key_type).expect("generate K2");
@@ -290,6 +313,44 @@ async fn ml_dsa_65_log_creates_updates_and_pre_rotates() {
 #[tokio::test]
 async fn ml_dsa_87_log_creates_updates_and_pre_rotates() {
     create_update_pre_rotate_and_validate(KeyType::MlDsa87, CryptoSuite::MlDsa87Jcs2024).await;
+}
+
+/// A generated post-quantum did:key is `did:key:u…` and its signer's
+/// verification method is `did:key:u…#vm` (w3c-ccg/did-key-spec#78).
+#[test]
+fn post_quantum_did_keys_use_the_vm_fragment() {
+    for key_type in [
+        KeyType::MlDsa44,
+        KeyType::MlDsa65,
+        KeyType::MlDsa87,
+        KeyType::SlhDsaSha2_128s,
+    ] {
+        let (did, key) = generate_did_key(key_type).expect("generate key");
+        assert!(did.starts_with("did:key:u"), "{key_type:?}: {did}");
+        assert_eq!(key.id, format!("{did}#vm"), "{key_type:?}");
+    }
+    // A classical did:key keeps the multibase fragment.
+    let (did, key) = generate_did_key(KeyType::Ed25519).expect("generate key");
+    let mb = did.strip_prefix("did:key:").unwrap();
+    assert_eq!(key.id, format!("{did}#{mb}"));
+}
+
+/// The update keys and next key hashes may hold the base64url (`u`) form of
+/// a post-quantum key, the one its did:key uses, as well as the base58btc
+/// one the tests above use: the log validates either way.
+#[tokio::test]
+async fn post_quantum_logs_validate_with_base64url_update_keys() {
+    for (key_type, suite) in ML_DSA {
+        create_update_pre_rotate_and_validate_with(key_type, suite, key_param_u, hash_param_u)
+            .await;
+    }
+    create_update_pre_rotate_and_validate_with(
+        KeyType::SlhDsaSha2_128s,
+        CryptoSuite::SlhDsa128Jcs2024,
+        key_param_u,
+        hash_param_u,
+    )
+    .await;
 }
 
 /// A signed genesis entry for a fresh key of `key_type`, as JSON.

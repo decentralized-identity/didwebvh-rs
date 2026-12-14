@@ -2,6 +2,33 @@
 
 ## Unreleased
 
+### Release 0.10.2 — did:key `#vm` verification methods for ML-DSA / SLH-DSA
+
+Follows w3c-ccg/did-key-spec#78: an ML-DSA or SLH-DSA did:key uses the
+base64url (`u`) header and the fixed `#vm` verification-method fragment
+(`did:key:u…#vm`), so a multi-kilobyte key is not repeated in every proof's
+`verificationMethod`. Classical keys keep `did:key:z…#z…`.
+
+#### Changed
+
+- **`generate_did_key` (`experimental-pqc`) produces `did:key:u…` DIDs and sets
+  the secret's id to `did:key:u…#vm`.** It produced `did:key:z…#z…` before,
+  which affinidi-did-common 0.6.5 and affinidi-data-integrity 0.11.1 refuse.
+- **Log-entry proof authorization reads the key from the did:key DID, not the
+  fragment, and checks the fragment against the key type.** `#vm` is accepted
+  for ML-DSA / SLH-DSA, the multikey for every other key; the pre-#78
+  `did:key:u…#u…` form is still accepted. A proof whose DID and fragment name
+  different keys is still refused.
+- **A post-quantum signer matches its update key or `nextKeyHashes` entry in
+  either encoding** (`u` or `z`), so logs written with base58btc ML-DSA update
+  keys keep validating with `#vm` proofs.
+- **`Witness::as_did_key` returns `did:key:u…#vm` for a post-quantum witness.**
+  New `Witness::as_legacy_did_key` gives the `did:key:{mb}#{mb}` form, which
+  witness validation also looks up so older witness proofs still count.
+- Requires affinidi-did-common 0.6.5, affinidi-data-integrity 0.11.1,
+  affinidi-secrets-resolver 0.7.3 and affinidi-encoding 0.2.4 (new direct
+  dependency).
+
 ### Release 0.10.1 — require affinidi-data-integrity 0.11
 
 #### Changed

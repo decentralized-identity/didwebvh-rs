@@ -1,6 +1,6 @@
 [package]
 name = "didwebvh-rs"
-version = "0.10.1"
+version = "0.10.2"
 description = "Implementation of the did:webvh method in Rust"
 repository = "https://github.com/decentralized-identity/didwebvh-rs"
 edition = "2024"
@@ -56,10 +56,13 @@ experimental-pqc = [
 # `DataIntegrityProof`, so a caller and this crate must share one copy. A range
 # across two generations let a lock keep this crate on the old one (see 0.10.1
 # and 0.8.6 in CHANGELOG.md).
-affinidi-data-integrity = "0.11"
-affinidi-did-common = ">=0.6, <0.7"
+affinidi-data-integrity = "0.11.1"
+affinidi-did-common = ">=0.6.5, <0.7"
+# did:key verification-method ids (`#vm` for ML-DSA / SLH-DSA,
+# w3c-ccg/did-key-spec#78).
+affinidi-encoding = "0.2.4"
 affinidi-time = "0.1"
-affinidi-secrets-resolver = ">=0.7, <0.8"
+affinidi-secrets-resolver = ">=0.7.3, <0.8"
 
 ahash = { version = "0.8", features = ["serde"] }
 arbitrary = { version = "1", features = ["derive"], optional = true }

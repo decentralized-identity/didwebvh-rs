@@ -262,10 +262,19 @@ impl Witness {
         canonicalize_witness_id(self.id.as_str())
     }
 
-    /// Returns the witness ID as a `did:key:z6...#z6...` verification method reference.
-    ///
-    /// The fragment is the raw multibase key (without the `did:key:` prefix).
+    /// Returns the witness ID as its did:key verification method reference:
+    /// `did:key:z6...#z6...`, or `did:key:u...#vm` for ML-DSA / SLH-DSA.
     pub fn as_did_key(&self) -> String {
+        let did = self.as_did();
+        // `did:key:{mb}#vm` for ML-DSA / SLH-DSA (w3c-ccg/did-key-spec#78).
+        affinidi_encoding::did_key::vm_id(&did).unwrap_or_else(|_| self.as_legacy_did_key())
+    }
+
+    /// The witness's verification method as `did:key:{mb}#{mb}`, the form
+    /// every key type used before w3c-ccg/did-key-spec#78. For a classical key
+    /// this is [`as_did_key`](Self::as_did_key); for a post-quantum key it is
+    /// the deprecated form, still matched so that older witness proofs count.
+    pub fn as_legacy_did_key(&self) -> String {
         let did = self.as_did();
         let raw_key = did.strip_prefix("did:key:").unwrap_or(did.as_str());
         [&did, "#", raw_key].concat()
