@@ -85,6 +85,16 @@ pub enum Version {
     /// Pre 1.0 ratification, there was a change in how Parameters were reset
     /// Null values vs. empty arrays
     V1_0Pre,
+
+    /// didwebvh v1.1 (Editors Draft, decentralized-identity/didwebvh#324):
+    /// v1.0 plus the post-quantum cryptosuites `mldsa44-jcs-2024` and
+    /// `mldsa65-jcs-2024`, proof sets, and the rule that once an entry has a
+    /// post-quantum proof every later entry must have one. A post-quantum
+    /// key's verification method is `did:key:u…#vm` (w3c-ccg/did-key-spec#78).
+    ///
+    /// Read and written only with the `experimental-pqc` feature: the
+    /// specification is a draft.
+    V1_1,
 }
 
 impl fmt::Display for Version {
@@ -92,6 +102,7 @@ impl fmt::Display for Version {
         match self {
             Version::V1_0 => write!(f, "did:webvh:1.0"),
             Version::V1_0Pre => write!(f, "did:webvh:1.0"),
+            Version::V1_1 => write!(f, "did:webvh:1.1"),
         }
     }
 }
@@ -102,6 +113,8 @@ impl TryFrom<&str> for Version {
     fn try_from(value: &str) -> Result<Self, Self::Error> {
         match value {
             "did:webvh:1.0" => Ok(Version::V1_0),
+            #[cfg(feature = "experimental-pqc")]
+            "did:webvh:1.1" => Ok(Version::V1_1),
             _ => Err(format!("Invalid WebVH Version: {value}")),
         }
     }
@@ -113,7 +126,79 @@ impl Version {
         match self {
             Version::V1_0Pre => 1.0, // Considered to be 1.0
             Version::V1_0 => 1.0,
+            Version::V1_1 => 1.1,
         }
+    }
+
+    /// Every cryptosuite a log-entry or witness proof may use under this
+    /// version (see [`Self::suite_for_key`] for which key type takes which).
+    pub fn permitted_suites(&self) -> Vec<affinidi_data_integrity::crypto_suites::CryptoSuite> {
+        use affinidi_data_integrity::crypto_suites::CryptoSuite;
+        match self {
+            #[cfg(feature = "experimental-pqc")]
+            Version::V1_1 => vec![
+                CryptoSuite::EddsaJcs2022,
+                CryptoSuite::MlDsa44Jcs2024,
+                CryptoSuite::MlDsa65Jcs2024,
+            ],
+            _ => vec![CryptoSuite::EddsaJcs2022],
+        }
+    }
+
+    /// The cryptosuite a proof signed by a key of `key_type` must use under
+    /// this version, for log-entry and witness proofs alike, or `None` when
+    /// this version permits no proof by that key type.
+    ///
+    /// | version | key type  | cryptosuite        |
+    /// |---------|-----------|--------------------|
+    /// | 1.0     | Ed25519   | `eddsa-jcs-2022`   |
+    /// | 1.1     | Ed25519   | `eddsa-jcs-2022`   |
+    /// | 1.1     | ML-DSA-44 | `mldsa44-jcs-2024` |
+    /// | 1.1     | ML-DSA-65 | `mldsa65-jcs-2024` |
+    ///
+    /// v1.1 reserves `mldsa87-jcs-2024` as *pending* (not yet defined by the
+    /// W3C Quantum-Resistant Cryptosuites draft) and requires resolvers to
+    /// reject it until it is; SLH-DSA is not listed. RDFC suites are never
+    /// permitted: didwebvh mandates JCS.
+    pub fn suite_for_key(
+        &self,
+        key_type: affinidi_secrets_resolver::secrets::KeyType,
+    ) -> Option<affinidi_data_integrity::crypto_suites::CryptoSuite> {
+        use affinidi_data_integrity::crypto_suites::CryptoSuite;
+        use affinidi_secrets_resolver::secrets::KeyType;
+        match (self, key_type) {
+            (_, KeyType::Ed25519) => Some(CryptoSuite::EddsaJcs2022),
+            #[cfg(feature = "experimental-pqc")]
+            (Version::V1_1, KeyType::MlDsa44) => Some(CryptoSuite::MlDsa44Jcs2024),
+            #[cfg(feature = "experimental-pqc")]
+            (Version::V1_1, KeyType::MlDsa65) => Some(CryptoSuite::MlDsa65Jcs2024),
+            _ => None,
+        }
+    }
+}
+
+/// Whether `suite` is one of didwebvh's *post-quantum* cryptosuites, as v1.1's
+/// cryptosuite table marks them. Used by the rule that once an entry has a
+/// post-quantum proof, every later entry must have one.
+pub(crate) fn is_post_quantum_suite(
+    suite: affinidi_data_integrity::crypto_suites::CryptoSuite,
+) -> bool {
+    #[cfg(feature = "experimental-pqc")]
+    {
+        use affinidi_data_integrity::crypto_suites::CryptoSuite;
+        matches!(
+            suite,
+            CryptoSuite::MlDsa44Jcs2024
+                | CryptoSuite::MlDsa65Jcs2024
+                | CryptoSuite::MlDsa87Jcs2024
+                | CryptoSuite::SlhDsa128Jcs2024
+        )
+    }
+    // Without the feature no post-quantum suite is known, or accepted.
+    #[cfg(not(feature = "experimental-pqc"))]
+    {
+        let _ = suite;
+        false
     }
 }
 
@@ -495,23 +580,28 @@ impl DIDWebVHState {
                 last_log_entry.validated_parameters
             );
 
-            // Ensure correct webvh version is being used
+            // Ensure correct webvh version is being used. The active version
+            // is the validated (inherited) one, not the last entry's own field.
+            let active_version = last_log_entry
+                .validated_parameters
+                .method
+                .unwrap_or_else(|| last_log_entry.get_webvh_version());
             let webvh_version = if let Some(this_version) = parameters.method {
                 if this_version.as_f32() < 1.0 {
                     return Err(DIDWebVHError::LogEntryError(
                         "WebVH Version must be 1.0 or higher".to_string(),
                     ));
-                } else if this_version.as_f32() < last_log_entry.get_webvh_version().as_f32() {
+                } else if this_version.as_f32() < active_version.as_f32() {
                     return Err(DIDWebVHError::LogEntryError(format!(
                         "This LogEntry WebVH Version ({}) must be equal or higher than the previous LogEntry version ({})",
                         this_version.as_f32(),
-                        last_log_entry.get_webvh_version().as_f32()
+                        active_version.as_f32()
                     )));
                 } else {
                     this_version
                 }
             } else {
-                Version::default()
+                active_version
             };
 
             LogEntry::create(
@@ -540,7 +630,7 @@ impl DIDWebVHState {
             };
             let mut parameters = parameters.clone();
             parameters.scid = Some(Arc::new(SCID_HOLDER.to_string()));
-            parameters.method = Some(Version::default());
+            parameters.method = Some(webvh_version);
 
             let log_entry = LogEntry::create(
                 SCID_HOLDER.to_string(),
@@ -602,14 +692,51 @@ impl DIDWebVHState {
             validated_parameters
         };
 
-        // Generate the proof for the log entry
-        let proof = DataIntegrityProof::sign(&new_entry, signing_key, SignOptions::new())
-            .await
-            .map_err(|e| {
-                DIDWebVHError::SCIDError(format!(
-                    "Couldn't generate Data Integrity Proof for LogEntry. Reason: {e}"
+        // Sign with the one cryptosuite the active version binds to this
+        // key's type; refuse a key the version does not permit rather than
+        // publish an entry no resolver will accept.
+        let version = validated_parameters.method.unwrap_or_default();
+        let suite = version
+            .suite_for_key(signing_key.key_type())
+            .ok_or_else(|| {
+                DIDWebVHError::LogEntryError(format!(
+                    "{version} does not permit a {:?} signing key{}",
+                    signing_key.key_type(),
+                    if cfg!(feature = "experimental-pqc") {
+                        " (did:webvh:1.1 permits Ed25519, ML-DSA-44 and ML-DSA-65)"
+                    } else {
+                        ""
+                    }
                 ))
             })?;
+        // didwebvh 1.1 §"Post-Quantum Proofs": once an entry has a
+        // post-quantum proof, every later one must have one too — an entry
+        // without it must not be published.
+        if !is_post_quantum_suite(suite)
+            && self.log_entries.last().is_some_and(|last| {
+                last.log_entry
+                    .get_proofs()
+                    .iter()
+                    .any(|p| is_post_quantum_suite(p.cryptosuite))
+            })
+        {
+            return Err(DIDWebVHError::LogEntryError(
+                "The previous entry has a post-quantum proof, so this entry must be signed \
+                 with a post-quantum key too"
+                    .to_string(),
+            ));
+        }
+        let proof = DataIntegrityProof::sign(
+            &new_entry,
+            signing_key,
+            SignOptions::new().with_cryptosuite(suite),
+        )
+        .await
+        .map_err(|e| {
+            DIDWebVHError::SCIDError(format!(
+                "Couldn't generate Data Integrity Proof for LogEntry. Reason: {e}"
+            ))
+        })?;
 
         new_entry.add_proof(proof);
 

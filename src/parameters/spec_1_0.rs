@@ -81,7 +81,7 @@ impl From<Parameters> for Parameters1_0 {
         Parameters1_0 {
             deactivated: value.deactivated,
             pre_rotation_active: value.pre_rotation_active,
-            method: value.method.map(|_| Version::V1_0.to_string()),
+            method: value.method.map(|v| v.to_string()),
             next_key_hashes: value.next_key_hashes.clone(),
             scid: value.scid.clone(),
             ttl: value.ttl,
@@ -98,7 +98,11 @@ impl From<Parameters1_0> for Parameters {
         Parameters {
             deactivated: value.deactivated,
             pre_rotation_active: value.pre_rotation_active,
-            method: value.method.map(|_| Version::V1_0),
+            // `LogEntry::from_string` refused any method it does not support,
+            // so this parses; fall back to 1.0 only for an entry built in code.
+            method: value
+                .method
+                .map(|m| Version::try_from(m.as_str()).unwrap_or(Version::V1_0)),
             next_key_hashes: value.next_key_hashes.clone(),
             scid: value.scid.clone(),
             ttl: value.ttl,

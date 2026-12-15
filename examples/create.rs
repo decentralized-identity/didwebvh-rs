@@ -40,8 +40,9 @@ async fn main() {
 
     // Build parameters — update_keys controls who can modify the DID
     let parameters = Parameters {
+        method: args.key_type.method(),
         update_keys: Some(Arc::new(vec![Multibase::new(
-            signing_key.get_public_keymultibase().unwrap(),
+            signing_key.get_public_multikey().unwrap(),
         )])),
         portable: Some(true),
         ..Default::default()
@@ -55,7 +56,7 @@ async fn main() {
         "verificationMethod": [{
             "id": "{DID}#key-0",
             "type": "Multikey",
-            "publicKeyMultibase": signing_key.get_public_keymultibase().unwrap(),
+            "publicKeyMultibase": signing_key.get_public_multikey().unwrap(),
             "controller": "{DID}"
         }],
         "authentication": ["{DID}#key-0"],

@@ -4,9 +4,9 @@ version = 4
 
 [[package]]
 name = "affinidi-crypto"
-version = "0.5.0"
+version = "0.5.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "2ec5febd79585bc9723e158c44cdae404988cb1264cef6079efcd906021ef8bd"
+checksum = "bfe821a7724c73b8221c7e76ef561ed01e9ea585423474eb191251b0ad2b240d"
 dependencies = [
  "affinidi-encoding",
  "base64",
@@ -27,9 +27,9 @@ dependencies = [
 
 [[package]]
 name = "affinidi-data-integrity"
-version = "0.11.0"
+version = "0.11.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "9a52034900cfd67f5bb55ce1c877b27ee48b8ea97d7b96c3b00404d7f23285ac"
+checksum = "1bcb1442d8d0ae9da6ce0072c8a1fcaac32d94e5f42cd5c927979c2a367697b4"
 dependencies = [
  "affinidi-crypto",
  "affinidi-encoding",
@@ -50,9 +50,9 @@ dependencies = [
 
 [[package]]
 name = "affinidi-did-common"
-version = "0.6.0"
+version = "0.6.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "b24589a191e087b6e34ce3b251b28ae36b320a1b90fad2357b07781f90e8788f"
+checksum = "d8ff8ce49f52eb7b2123e23b382a77090ebc9fe38d8042cc1951845b6a71954f"
 dependencies = [
  "affinidi-crypto",
  "affinidi-encoding",
@@ -67,10 +67,11 @@ dependencies = [
 
 [[package]]
 name = "affinidi-encoding"
-version = "0.2.0"
+version = "0.2.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "508445ae5a01caf7b056abd40db7557b770b4277bb02ab82e443218e767775ba"
+checksum = "b6ac53a48519ff6e5a8263ae46082938b35c862da0f85b38c221924632242057"
 dependencies = [
+ "base64",
  "bs58",
  "serde",
  "thiserror",
@@ -92,9 +93,9 @@ dependencies = [
 
 [[package]]
 name = "affinidi-secrets-resolver"
-version = "0.7.0"
+version = "0.7.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "fef9697f6d8ab62094ec98fc8c22436c8d88850bb310aa2111940e6fec029efb"
+checksum = "1dfe8e86a5dfc62e0d39bdfed74b6b4e11aaf43e9c635156c6dd7ace22f538b3"
 dependencies = [
  "affinidi-crypto",
  "affinidi-encoding",
@@ -483,10 +484,11 @@ dependencies = [
 
 [[package]]
 name = "didwebvh-rs"
-version = "0.10.1"
+version = "0.11.0"
 dependencies = [
  "affinidi-data-integrity",
  "affinidi-did-common",
+ "affinidi-encoding",
  "affinidi-secrets-resolver",
  "affinidi-time",
  "ahash",

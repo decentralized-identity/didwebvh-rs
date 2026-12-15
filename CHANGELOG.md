@@ -2,6 +2,58 @@
 
 ## Unreleased
 
+### Release 0.11.0 — did:webvh v1.1 post-quantum rules (`experimental-pqc`)
+
+Aligns the `experimental-pqc` feature with the did:webvh v1.1 draft
+(decentralized-identity/didwebvh#324), with post-quantum verification
+methods as w3c-ccg/did-key-spec#78 defines them (`did:key:u…#vm`).
+
+#### Added
+
+- **`Version::V1_1` (`did:webvh:1.1`).** Parsed and written with the
+  `experimental-pqc` feature; same log-entry shape as 1.0. A DID opts in on
+  its first entry or upgrades on a later one, and never moves back.
+- **`Version::suite_for_key` and `Version::permitted_suites`** — the
+  cryptosuite table of each version: 1.0 permits `eddsa-jcs-2022`; 1.1 adds
+  `mldsa44-jcs-2024` (ML-DSA-44) and `mldsa65-jcs-2024` (ML-DSA-65), for
+  log-entry and witness proofs alike.
+- **`WitnessVerifyOptions::check_proof_shape_for(proof, version)`** — the
+  witness-proof shape check for an entry of a given version.
+
+#### Changed (breaking)
+
+- **An unknown `method` is refused.** It used to be read silently as
+  `did:webvh:1.0`; the spec requires resolution to stop.
+- **The cryptosuite a proof may use follows the active `method`**, not the
+  build feature. With `experimental-pqc`, an ML-DSA proof on a
+  `did:webvh:1.0` entry is now refused (v1.1 failure example 8), and
+  `mldsa87-jcs-2024` and `slhdsa128-jcs-2024` are refused under every
+  version (v1.1 lists `mldsa87-jcs-2024` as pending and SLH-DSA not at all).
+  `create_log_entry` refuses a signer the version does not permit, and signs
+  with the version's suite for the key.
+- **Once an entry has a post-quantum proof, every later entry must have
+  one** (v1.1 §"Post-Quantum Proofs"), on creation and on resolution.
+- **Every proof of a proof set is verified** (cryptosuite, purpose,
+  authorization, signature), and a key may sign only one of them. Only the
+  first proof was checked before.
+- **Witness proofs follow the version of the entry they cover**: under 1.1
+  an ML-DSA-44 / -65 witness proof needs no `extra_allowed_suites` opt-in.
+- **Validated parameters carry the active `method`**
+  (`LogEntryState::validated_parameters.method`), inherited from earlier
+  entries, and `LogEntry::get_webvh_version` reports an entry's own
+  `method` (`did:webvh:1.1` as `V1_1`).
+- **The CLI writes multikeys in the encoding their type requires**
+  (`get_public_multikey`): base64url (`u`) for ML-DSA update keys and
+  `nextKeyHashes` inputs, as v1.1 requires; base58btc for Ed25519 as
+  before. Base58btc ML-DSA keys in existing logs still authorize. The CLI
+  creates a `did:webvh:1.1` DID when it is given post-quantum update keys.
+
+#### Fixed
+
+- The `generate_history` example looked up a post-quantum witness's secret
+  under `did:key:u…#u…`; it now uses `Witness::as_did_key` (`#vm`).
+- `fuzz/Cargo.lock` resolves the dependency floors 0.10.2 raised.
+
 ### Release 0.10.2 — did:key `#vm` verification methods for ML-DSA / SLH-DSA
 
 Follows w3c-ccg/did-key-spec#78: an ML-DSA or SLH-DSA did:key uses the

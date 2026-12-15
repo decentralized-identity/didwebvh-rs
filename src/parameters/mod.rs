@@ -336,6 +336,21 @@ impl Parameters {
             }
         }
 
+        // The `method` in force: this entry's own, else the one before it.
+        // didwebvh: an entry may move to a later version, never an earlier
+        // one. The first entry falls back to the default version when it
+        // states none.
+        let previous_method = previous.and_then(|p| p.method);
+        if let (Some(this), Some(before)) = (self.method, previous_method)
+            && this.as_f32() < before.as_f32()
+        {
+            return Err(DIDWebVHError::ParametersError(format!(
+                "method {this} is earlier than the active method {before}: \
+                 a DID cannot move back to an earlier version"
+            )));
+        }
+        new_parameters.method = Some(self.method.or(previous_method).unwrap_or_default());
+
         // Validate and process nextKeyHashes
         match &self.next_key_hashes {
             None => {

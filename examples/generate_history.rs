@@ -25,7 +25,7 @@
 #[path = "common/suite.rs"]
 mod suite;
 
-use affinidi_data_integrity::{DataIntegrityProof, SignOptions, crypto_suites::CryptoSuite};
+use affinidi_data_integrity::{DataIntegrityProof, SignOptions};
 use affinidi_secrets_resolver::{SecretsResolver, SimpleSecretsResolver, secrets::Secret};
 use anyhow::{Result, anyhow, bail};
 use byte_unit::{Byte, UnitType};
@@ -337,15 +337,9 @@ pub async fn main() -> Result<()> {
     }
 
     // Witness proofs inherit their cryptosuite from the signer's key type.
-    // The didwebvh 1.0 spec mandates `eddsa-jcs-2022` for witnesses, so
-    // anything else (notably the PQC suites this example can opt into via
-    // `--key-type`) must be explicitly admitted at verify time.
-    let mut verify_options = WitnessVerifyOptions::new();
-    if let Some(suite) = CryptoSuite::default_for_key_type(args.key_type.key_type())
-        && suite != CryptoSuite::EddsaJcs2022
-    {
-        verify_options = verify_options.with_extra_allowed_suite(suite);
-    }
+    // A post-quantum log is did:webvh 1.1, which permits the ML-DSA suites
+    // for witnesses, so the strict defaults verify it.
+    let verify_options = WitnessVerifyOptions::new();
 
     let start3 = SystemTime::now();
     verify_state
@@ -559,11 +553,12 @@ async fn generate_did(
 
     let mut builder = Parameters::new();
     builder
+        .with_method(args.key_type.method().unwrap_or_default())
         .with_portable(true)
-        .with_update_keys(vec![signing_did1_secret.get_public_keymultibase()?])
+        .with_update_keys(vec![signing_did1_secret.get_public_multikey()?])
         .with_next_key_hashes(vec![
-            next_key1.get_public_keymultibase_hash()?,
-            next_key2.get_public_keymultibase_hash()?,
+            next_key1.get_public_multikey_hash()?,
+            next_key2.get_public_multikey_hash()?,
         ])
         .with_watchers(vec![
             "https://watcher-1.affinidi.com/v1/webvh".to_string(),
@@ -615,12 +610,9 @@ async fn witness_log_entry(
     };
 
     for witness in witness_nodes {
-        let key = witness.id.as_str().split_at(8);
-        // Get secret for Witness
-        let Some(secret) = secrets
-            .get_secret(&[witness.id.as_str(), "#", key.1].concat())
-            .await
-        else {
+        // Get secret for Witness: its did:key verification method
+        // (`#vm` for a post-quantum key, w3c-ccg/did-key-spec#78).
+        let Some(secret) = secrets.get_secret(&witness.as_did_key()).await else {
             bail!("Couldn't find secret for witness ({})!", witness.id)
         };
 
@@ -668,14 +660,14 @@ async fn create_log_entry(
     stats.update_keys_generated += 2;
 
     new_params.next_key_hashes = Some(Arc::new(vec![
-        Multibase::new(next_key1.get_public_keymultibase_hash()?),
-        Multibase::new(next_key2.get_public_keymultibase_hash()?),
+        Multibase::new(next_key1.get_public_multikey_hash()?),
+        Multibase::new(next_key2.get_public_multikey_hash()?),
     ]));
 
     // Modify update_key for this entry
     let update_keys = previous_keys
         .iter()
-        .map(|s| Multibase::new(s.get_public_keymultibase().unwrap()))
+        .map(|s| Multibase::new(s.get_public_multikey().unwrap()))
         .collect();
     new_params.update_keys = Some(Arc::new(update_keys));
 

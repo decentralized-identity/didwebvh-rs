@@ -42,7 +42,7 @@ impl MyKmsSigner {
     }
 
     fn public_key_multibase(&self) -> String {
-        self.inner.get_public_keymultibase().unwrap()
+        self.inner.get_public_multikey().unwrap()
     }
 }
 
@@ -69,6 +69,7 @@ async fn main() {
     let pub_mb = signer.public_key_multibase();
 
     let parameters = Parameters {
+        method: args.key_type.method(),
         update_keys: Some(Arc::new(vec![Multibase::new(&pub_mb)])),
         portable: Some(true),
         ..Default::default()
