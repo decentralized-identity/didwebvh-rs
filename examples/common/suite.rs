@@ -5,8 +5,9 @@
 //! consumers. Each example pulls this in with
 //! `#[path = "common/suite.rs"] mod suite;`.
 //!
-//! Classical suites are always available. PQC suites (`ml-dsa-44`,
-//! `ml-dsa-65`, `ml-dsa-87`, `slh-dsa-128`) are gated on the `experimental-pqc` Cargo feature —
+//! Classical suites are always available. The post-quantum suites did:webvh
+//! 1.1 (draft) permits, `ml-dsa-44` and `ml-dsa-65`, are gated on the
+//! `experimental-pqc` Cargo feature —
 //! the clap variant literally does not exist without the feature, so
 //! passing `--key-type ml-dsa-44` on a build without the feature fails
 //! at argument parsing with a clear "invalid value" rather than a
@@ -35,31 +36,18 @@ pub enum Suite {
     /// secp256k1. Bitcoin / Ethereum ecosystems.
     #[value(name = "secp256k1")]
     Secp256k1,
-    /// ML-DSA-44 (FIPS 204). Post-quantum signing.
+    /// ML-DSA-44 (FIPS 204). Post-quantum signing with `mldsa44-jcs-2024`.
     ///
-    /// Experimental — not yet in the didwebvh 1.0 spec. Interop-test only.
+    /// did:webvh 1.1 (draft) — experimental.
     #[cfg(feature = "experimental-pqc")]
     #[value(name = "ml-dsa-44")]
     MlDsa44,
     /// ML-DSA-65 (FIPS 204). Post-quantum signing with `mldsa65-jcs-2024`.
     ///
-    /// Experimental — not yet in the didwebvh 1.0 spec. Interop-test only.
+    /// did:webvh 1.1 (draft) — experimental.
     #[cfg(feature = "experimental-pqc")]
     #[value(name = "ml-dsa-65")]
     MlDsa65,
-    /// ML-DSA-87 (FIPS 204). Post-quantum signing with `mldsa87-jcs-2024`,
-    /// the Affinidi TDK suite (not defined by W3C).
-    ///
-    /// Experimental — not yet in the didwebvh 1.0 spec. Interop-test only.
-    #[cfg(feature = "experimental-pqc")]
-    #[value(name = "ml-dsa-87")]
-    MlDsa87,
-    /// SLH-DSA-SHA2-128s (FIPS 205). Post-quantum signing, stateless hash-based.
-    ///
-    /// Experimental — not yet in the didwebvh 1.0 spec. Interop-test only.
-    #[cfg(feature = "experimental-pqc")]
-    #[value(name = "slh-dsa-128")]
-    SlhDsa128,
 }
 
 impl Suite {
@@ -75,10 +63,19 @@ impl Suite {
             Self::MlDsa44 => KeyType::MlDsa44,
             #[cfg(feature = "experimental-pqc")]
             Self::MlDsa65 => KeyType::MlDsa65,
+        }
+    }
+
+    /// The `method` a DID signed with this suite's keys needs: did:webvh 1.0
+    /// permits Ed25519 only; the post-quantum suites need 1.1. `None` keeps
+    /// the library default (1.0).
+    #[must_use]
+    #[allow(dead_code)] // not every example creates a DID
+    pub fn method(self) -> Option<didwebvh_rs::Version> {
+        match self {
             #[cfg(feature = "experimental-pqc")]
-            Self::MlDsa87 => KeyType::MlDsa87,
-            #[cfg(feature = "experimental-pqc")]
-            Self::SlhDsa128 => KeyType::SlhDsaSha2_128s,
+            Self::MlDsa44 | Self::MlDsa65 => Some(didwebvh_rs::Version::V1_1),
+            _ => None,
         }
     }
 }

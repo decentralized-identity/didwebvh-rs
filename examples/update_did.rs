@@ -28,7 +28,7 @@ async fn main() {
     let args = Args::parse();
 
     let (_did, signing_key) = generate_did_key(args.key_type.key_type()).unwrap();
-    let pk = signing_key.get_public_keymultibase().unwrap();
+    let pk = signing_key.get_public_multikey().unwrap();
 
     // Create the DID using the high-level API
     let create_config = CreateDIDConfig::builder()
@@ -47,6 +47,7 @@ async fn main() {
             "assertionMethod": ["{DID}#key-0"],
         }))
         .parameters(Parameters {
+            method: args.key_type.method(),
             update_keys: Some(Arc::new(vec![Multibase::new(pk.clone())])),
             ..Default::default()
         })
@@ -65,6 +66,7 @@ async fn main() {
             None,
             create_result.log_entry().get_state(),
             &Parameters {
+                method: args.key_type.method(),
                 update_keys: Some(Arc::new(vec![Multibase::new(pk)])),
                 ..Default::default()
             },

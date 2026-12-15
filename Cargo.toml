@@ -1,6 +1,6 @@
 [package]
 name = "didwebvh-rs"
-version = "0.10.2"
+version = "0.11.0"
 description = "Implementation of the did:webvh method in Rust"
 repository = "https://github.com/decentralized-identity/didwebvh-rs"
 edition = "2024"
@@ -37,15 +37,14 @@ arbitrary = ["dep:arbitrary"]
 # Requires a nightly toolchain; keeping it off by default is what lets
 # `--all-targets` succeed on stable.
 nightly = []
-# Experimental post-quantum cryptosuites (ML-DSA-{44,65,87}, SLH-DSA-128).
-# Not yet in the didwebvh 1.0 spec — enable only for interop testing with
-# other PQC-aware implementations. See README "Experimental PQC support"
-# for a worked example.
+# The did:webvh v1.1 draft (decentralized-identity/didwebvh#324): reads and
+# writes `did:webvh:1.1`, which permits the post-quantum cryptosuites
+# mldsa44-jcs-2024 and mldsa65-jcs-2024. Experimental while v1.1 is a draft.
+# See README "Experimental PQC support".
 #
-# Runtime companion: `WitnessVerifyOptions::extra_allowed_suites` widens
-# the accepted witness cryptosuite set at runtime without rebuilding,
-# useful when a consumer wants PQC on the resolve path but doesn't want
-# to ship a PQC-generating build.
+# Runtime companion: `WitnessVerifyOptions::extra_allowed_suites` accepts a
+# witness cryptosuite the active version does not permit, without
+# rebuilding.
 experimental-pqc = [
   "affinidi-data-integrity/post-quantum",
   "affinidi-secrets-resolver/post-quantum",

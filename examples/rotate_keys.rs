@@ -33,7 +33,7 @@ async fn main() {
 
     // Generate the initial signing key
     let (_did, signing_key) = generate_did_key(kt).unwrap();
-    let pk = signing_key.get_public_keymultibase().unwrap();
+    let pk = signing_key.get_public_multikey().unwrap();
 
     // Create the DID
     let create_config = CreateDIDConfig::builder()
@@ -52,6 +52,7 @@ async fn main() {
             "assertionMethod": ["{DID}#key-0"],
         }))
         .parameters(Parameters {
+            method: args.key_type.method(),
             update_keys: Some(Arc::new(vec![Multibase::new(pk)])),
             ..Default::default()
         })
@@ -70,8 +71,9 @@ async fn main() {
             None,
             create_result.log_entry().get_state(),
             &Parameters {
+                method: args.key_type.method(),
                 update_keys: Some(Arc::new(vec![Multibase::new(
-                    signing_key.get_public_keymultibase().unwrap(),
+                    signing_key.get_public_multikey().unwrap(),
                 )])),
                 ..Default::default()
             },
@@ -82,7 +84,7 @@ async fn main() {
 
     // Generate a new key for rotation (same suite as the initial key).
     let (_new_did, new_key) = generate_did_key(kt).unwrap();
-    let new_pk = new_key.get_public_keymultibase().unwrap();
+    let new_pk = new_key.get_public_multikey().unwrap();
 
     // Rotate keys using update_did()
     let update_config = UpdateDIDConfig::builder()

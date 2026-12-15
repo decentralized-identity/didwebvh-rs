@@ -15,21 +15,30 @@ pub mod validate;
 
 /// Runtime options for verifying witness proofs.
 ///
-/// didwebvh 1.0 §"The Witness Proofs File" mandates that witness Data
-/// Integrity proofs use the `eddsa-jcs-2022` cryptosuite with
-/// `proofPurpose` of `assertionMethod`. `WitnessVerifyOptions` lets a
-/// caller additively widen the accepted cryptosuite set (for example, to
-/// interop with a non-spec implementation that emits PQC-signed witness
-/// proofs) without forcing a feature-flag rebuild.
+/// didwebvh §"The Witness Proofs File" requires witness Data Integrity
+/// proofs with `proofPurpose` of `assertionMethod` and a cryptosuite the
+/// version of the witnessed entry permits: `eddsa-jcs-2022` under 1.0; under
+/// 1.1 also `mldsa44-jcs-2024` and `mldsa65-jcs-2024`
+/// ([`crate::Version::suite_for_key`]). `WitnessVerifyOptions` lets a caller
+/// additively widen the accepted cryptosuite set (for example, to interop
+/// with an implementation that emits post-quantum witness proofs on 1.0
+/// entries) without a rebuild.
 ///
 /// `#[non_exhaustive]` so future fields (e.g. expiry windows, allowed
 /// `proofPurpose` values) don't break callers.
 #[derive(Clone, Debug, Default)]
 #[non_exhaustive]
 pub struct WitnessVerifyOptions {
-    /// Cryptosuites accepted for witness proofs in addition to the spec
-    /// default `eddsa-jcs-2022`. Empty by default — strict spec mode.
+    /// Cryptosuites accepted for witness proofs in addition to the ones the
+    /// active didwebvh version permits (`eddsa-jcs-2022`; under
+    /// `did:webvh:1.1`, also `mldsa44-jcs-2024` and `mldsa65-jcs-2024`).
+    /// Empty by default — strict spec mode.
     pub extra_allowed_suites: Vec<CryptoSuite>,
+
+    /// The active didwebvh version of each entry in the log being validated,
+    /// by versionId, so a witness proof is held to the cryptosuites of the
+    /// entry it covers. Filled by `DIDWebVHState::validate_with`.
+    pub(crate) entry_versions: std::sync::Arc<std::collections::HashMap<String, crate::Version>>,
 }
 
 impl WitnessVerifyOptions {
@@ -46,12 +55,21 @@ impl WitnessVerifyOptions {
         self
     }
 
-    /// Returns true if the supplied suite is accepted under these options.
-    ///
-    /// Checks the spec-mandated `eddsa-jcs-2022` first, then any additional
-    /// suites the caller opted into.
+    /// Returns true if the supplied suite is accepted under these options
+    /// for a `did:webvh:1.0` entry: the spec-mandated `eddsa-jcs-2022`, or a
+    /// suite the caller opted into. The cryptosuites a later version adds are
+    /// accepted by [`Self::check_proof_shape_for`].
     pub fn suite_is_allowed(&self, suite: CryptoSuite) -> bool {
         suite == CryptoSuite::EddsaJcs2022 || self.extra_allowed_suites.contains(&suite)
+    }
+
+    /// The active version of the entry `version_id`, when this validation
+    /// recorded it; otherwise `fallback`.
+    pub(crate) fn version_of(&self, version_id: &str, fallback: crate::Version) -> crate::Version {
+        self.entry_versions
+            .get(version_id)
+            .copied()
+            .unwrap_or(fallback)
     }
 
     /// Enforce the structural constraints from didwebvh 1.0 §"The Witness
@@ -72,7 +90,19 @@ impl WitnessVerifyOptions {
         &self,
         proof: &affinidi_data_integrity::DataIntegrityProof,
     ) -> Result<(), DIDWebVHError> {
-        crate::log_entry::enforce_witness_proof_shape(proof, self)
+        crate::log_entry::enforce_witness_proof_shape(proof, crate::Version::V1_0, self)
+    }
+
+    /// [`Self::check_proof_shape`] for a witness proof on an entry whose
+    /// active didwebvh version is `version`: the cryptosuite must be the one
+    /// `version` binds to the witness key's type
+    /// ([`crate::Version::suite_for_key`]) or one the caller opted into.
+    pub fn check_proof_shape_for(
+        &self,
+        proof: &affinidi_data_integrity::DataIntegrityProof,
+        version: crate::Version,
+    ) -> Result<(), DIDWebVHError> {
+        crate::log_entry::enforce_witness_proof_shape(proof, version, self)
     }
 }
 

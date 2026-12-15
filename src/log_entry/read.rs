@@ -6,8 +6,7 @@ use super::LogEntry;
 use crate::{
     DIDWebVHError, Multibase, SCID_HOLDER,
     log_entry::{
-        LogEntryMethods, log_entry_suite_for_key, resolve_proof_key, spec_1_0::LogEntry1_0,
-        spec_1_0_pre::LogEntry1_0Pre,
+        LogEntryMethods, resolve_proof_key, spec_1_0::LogEntry1_0, spec_1_0_pre::LogEntry1_0Pre,
     },
     parameters::Parameters,
 };
@@ -78,68 +77,72 @@ impl LogEntry {
         debug!("Verifiying LogEntry: {}", self.get_version_id());
 
         // Ensure we are dealing with a signed LogEntry
-        let Some(proof) = &self.get_proofs().first() else {
+        let proofs = self.get_proofs();
+        if proofs.is_empty() {
             return Err(DIDWebVHError::ValidationError(
                 "Missing proof in the signed LogEntry!".to_string(),
             ));
-        };
-
-        // Ensure proofPurpose is assertionMethod as required by the spec
-        if proof.proof_purpose != "assertionMethod" {
-            return Err(DIDWebVHError::ValidationError(format!(
-                "Invalid proofPurpose '{}': must be 'assertionMethod'",
-                proof.proof_purpose
-            )));
         }
 
-        // didwebvh 1.0 mandates eddsa-jcs-2022 for the controller's log-entry
-        // proof. Enforcing it here (as we already do for witness proofs via
-        // enforce_witness_proof_shape) blocks algorithm-substitution: the key
-        // bytes are decoded from did:key independently of the suite, so a
-        // proof that selects a different suite would otherwise feed those
-        // bytes into a verifier they were not generated for.
-        //
-        // The `experimental-pqc` feature widens the accepted set to one
-        // JCS-canonicalized suite per post-quantum parameter set (see
-        // `log_entry_suite_for_key`; not yet in didwebvh 1.0 — opt-in build
-        // flag). RDFC variants are always rejected: didwebvh 1.0 mandates JCS
-        // canonicalization, and accepting an RDFC suite would re-introduce the
-        // algorithm-substitution risk this check exists to close.
-        let cryptosuite_ok = match proof.cryptosuite {
-            affinidi_data_integrity::crypto_suites::CryptoSuite::EddsaJcs2022 => true,
-            #[cfg(feature = "experimental-pqc")]
-            affinidi_data_integrity::crypto_suites::CryptoSuite::MlDsa44Jcs2024
-            | affinidi_data_integrity::crypto_suites::CryptoSuite::MlDsa65Jcs2024
-            | affinidi_data_integrity::crypto_suites::CryptoSuite::MlDsa87Jcs2024
-            | affinidi_data_integrity::crypto_suites::CryptoSuite::SlhDsa128Jcs2024 => true,
-            _ => false,
-        };
-        if !cryptosuite_ok {
-            return Err(DIDWebVHError::ValidationError(format!(
-                "Invalid cryptosuite {}: log entry proofs must use eddsa-jcs-2022 \
-                 (or, with the `experimental-pqc` build feature, a JCS post-quantum \
-                 suite: mldsa44-jcs-2024 or mldsa65-jcs-2024 from the W3C \
-                 Quantum-Resistant Cryptosuites draft, mldsa87-jcs-2024 from the \
-                 Affinidi TDK, or slhdsa128-jcs-2024)",
-                proof.cryptosuite
-            )));
-        }
+        // The `method` in force for this entry — its own, else the one before
+        // it (`Parameters::validate` refuses a move to an earlier version) —
+        // decides the cryptosuites its proofs may use.
+        let version = self
+            .get_parameters()
+            .method
+            .or(previous_parameters.and_then(|p| p.method))
+            .unwrap_or_default();
 
-        // The suite must be the one bound to the signing key's type: an
-        // ML-DSA-65 key only with mldsa65-jcs-2024, an ML-DSA-87 key only with
-        // mldsa87-jcs-2024, and so on. Each suite is allowed above, so without
-        // this a proof could pair one parameter set's key with another's suite.
-        let signing_key = resolve_proof_key(proof)?;
-        let bound_suite = log_entry_suite_for_key(signing_key.key_type);
-        if bound_suite != Some(proof.cryptosuite) {
-            return Err(DIDWebVHError::ValidationError(format!(
-                "Invalid cryptosuite {}: the signing key {} is {:?}, which a log entry \
-                 proof may sign only with {}",
-                proof.cryptosuite,
-                proof.verification_method,
-                signing_key.key_type,
-                bound_suite.map_or_else(|| "no cryptosuite".to_string(), |s| s.to_string()),
-            )));
+        // Every proof's shape, before anything else is read from the entry.
+        let mut signing_keys = Vec::with_capacity(proofs.len());
+        for proof in proofs {
+            // Ensure proofPurpose is assertionMethod as required by the spec
+            if proof.proof_purpose != "assertionMethod" {
+                return Err(DIDWebVHError::ValidationError(format!(
+                    "Invalid proofPurpose '{}': must be 'assertionMethod'",
+                    proof.proof_purpose
+                )));
+            }
+
+            // The cryptosuite must be the one the active version binds to
+            // the signing key's type (`Version::suite_for_key`): v1.0 permits
+            // eddsa-jcs-2022 only; v1.1 adds mldsa44-jcs-2024 and
+            // mldsa65-jcs-2024 (with the `experimental-pqc` feature, while
+            // v1.1 is a draft), and requires rejecting mldsa87-jcs-2024 until
+            // it is defined. Binding the suite to the key blocks algorithm
+            // substitution: the key bytes are decoded from the did:key
+            // independently of the suite, so a proof that names another suite
+            // would feed them to a verifier they were not made for. RDFC
+            // suites are never permitted: didwebvh mandates JCS.
+            let permitted = version.permitted_suites();
+            if !permitted.contains(&proof.cryptosuite) {
+                return Err(DIDWebVHError::ValidationError(format!(
+                    "Invalid cryptosuite {}: {version} log entry proofs must use {}",
+                    proof.cryptosuite,
+                    permitted
+                        .iter()
+                        .map(ToString::to_string)
+                        .collect::<Vec<_>>()
+                        .join(" or "),
+                )));
+            }
+            let signing_key = resolve_proof_key(proof)?;
+            let bound_suite = version.suite_for_key(signing_key.key_type);
+            if bound_suite != Some(proof.cryptosuite) {
+                return Err(DIDWebVHError::ValidationError(match bound_suite {
+                    Some(bound) => format!(
+                        "Invalid cryptosuite {}: under {version} the signing key {} is {:?}, \
+                         which a proof may sign only with {bound}",
+                        proof.cryptosuite, proof.verification_method, signing_key.key_type,
+                    ),
+                    None => format!(
+                        "Invalid cryptosuite {}: {version} permits no proof by the {:?} \
+                         key {}",
+                        proof.cryptosuite, signing_key.key_type, proof.verification_method,
+                    ),
+                }));
+            }
+            signing_keys.push(signing_key);
         }
 
         // Ensure the Parameters are correctly setup
@@ -153,7 +156,7 @@ impl LogEntry {
         };
         debug!("Validated parameters: {parameters:#?}");
 
-        // Ensure that the signed proof key is part of the authorized keys.
+        // The keys that may sign this entry.
         //
         // didwebvh 1.0 §"Authorized Keys for the New DID Log Entry":
         // - Pre-rotation mode (previous entry declared `nextKeyHashes`): the current
@@ -191,18 +194,8 @@ impl LogEntry {
             }
             _ => &parameters.active_update_keys,
         };
-        if !LogEntry::check_signing_key_authorized(authorized, &proof.verification_method) {
-            warn!(
-                "Signing key {} is not authorized",
-                &proof.verification_method
-            );
-            return Err(DIDWebVHError::ValidationError(format!(
-                "Signing key ({}) is not authorized",
-                proof.verification_method
-            )));
-        }
 
-        // Verify Signature
+        // The document every proof signs: the entry without its proofs.
         let verify_doc = match self {
             LogEntry::Spec1_0(log_entry) => LogEntry::Spec1_0(LogEntry1_0 {
                 proof: Vec::new(),
@@ -214,15 +207,62 @@ impl LogEntry {
             }),
         };
 
-        proof
-            .verify_with_public_key(
-                &verify_doc,
-                signing_key.public_key_bytes.as_slice(),
-                VerifyOptions::new(),
-            )
-            .map_err(|e| {
-                DIDWebVHError::LogEntryError(format!("Signature verification failed: {e}"))
-            })?;
+        // didwebvh 1.1 §"Authorized Keys": an entry may carry more than one
+        // proof (a proof set, which Data Integrity — and so v1.0 — always
+        // permitted). Every proof must pass every check, and no key may sign
+        // more than one of them.
+        let mut signers: Vec<Vec<u8>> = Vec::with_capacity(proofs.len());
+        let mut has_post_quantum_proof = false;
+        for (proof, signing_key) in proofs.iter().zip(signing_keys) {
+            if signers.contains(&signing_key.public_key_bytes) {
+                return Err(DIDWebVHError::ValidationError(format!(
+                    "The key {} signs more than one of this entry's proofs",
+                    proof.verification_method
+                )));
+            }
+
+            if !LogEntry::check_signing_key_authorized(authorized, &proof.verification_method) {
+                warn!(
+                    "Signing key {} is not authorized",
+                    &proof.verification_method
+                );
+                return Err(DIDWebVHError::ValidationError(format!(
+                    "Signing key ({}) is not authorized",
+                    proof.verification_method
+                )));
+            }
+
+            proof
+                .verify_with_public_key(
+                    &verify_doc,
+                    signing_key.public_key_bytes.as_slice(),
+                    VerifyOptions::new(),
+                )
+                .map_err(|e| {
+                    DIDWebVHError::LogEntryError(format!("Signature verification failed: {e}"))
+                })?;
+
+            has_post_quantum_proof |= crate::is_post_quantum_suite(proof.cryptosuite);
+            signers.push(signing_key.public_key_bytes);
+        }
+
+        // didwebvh 1.1 §"Post-Quantum Proofs": once an entry has a proof that
+        // uses a post-quantum cryptosuite, every later entry must have one.
+        // The log is verified in order and every entry is held to this, so the
+        // entry before this one had a post-quantum proof if any earlier one did.
+        if !has_post_quantum_proof
+            && previous_log_entry.is_some_and(|previous| {
+                previous
+                    .get_proofs()
+                    .iter()
+                    .any(|p| crate::is_post_quantum_suite(p.cryptosuite))
+            })
+        {
+            return Err(DIDWebVHError::ValidationError(
+                "The previous entry has a post-quantum proof, so this entry must have one too"
+                    .to_string(),
+            ));
+        }
 
         // As a version of this LogEntry gets modified to recalculate hashes,
         // we create a clone once and reuse it for verification

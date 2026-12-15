@@ -109,11 +109,12 @@ pub async fn main() -> Result<()> {
     let did_document = build_did_document(&did_template, &signing_key, args.services)?;
 
     let params = Parameters::new()
+        .with_method(args.key_type.method().unwrap_or_default())
         .with_portable(true)
-        .with_update_keys(vec![signing_key.get_public_keymultibase()?])
+        .with_update_keys(vec![signing_key.get_public_multikey()?])
         .with_next_key_hashes(vec![
-            next_keys[0].get_public_keymultibase_hash()?,
-            next_keys[1].get_public_keymultibase_hash()?,
+            next_keys[0].get_public_multikey_hash()?,
+            next_keys[1].get_public_multikey_hash()?,
         ])
         .with_ttl(3600)
         .build();
@@ -296,7 +297,7 @@ fn build_did_document(
     signing_key: &Secret,
     num_services: usize,
 ) -> Result<serde_json::Value> {
-    let pk = signing_key.get_public_keymultibase()?;
+    let pk = signing_key.get_public_multikey()?;
 
     let services: Vec<serde_json::Value> = (0..num_services)
         .map(|i| {
@@ -356,14 +357,14 @@ async fn create_update_entry(
     secrets.insert(next_key2.clone()).await;
 
     new_params.next_key_hashes = Some(Arc::new(vec![
-        Multibase::new(next_key1.get_public_keymultibase_hash()?),
-        Multibase::new(next_key2.get_public_keymultibase_hash()?),
+        Multibase::new(next_key1.get_public_multikey_hash()?),
+        Multibase::new(next_key2.get_public_multikey_hash()?),
     ]));
 
     // Rotate update keys to previous next keys
     let update_keys = previous_keys
         .iter()
-        .map(|s| Multibase::new(s.get_public_keymultibase().unwrap()))
+        .map(|s| Multibase::new(s.get_public_multikey().unwrap()))
         .collect();
     new_params.update_keys = Some(Arc::new(update_keys));
 
@@ -371,7 +372,7 @@ async fn create_update_entry(
     let signing_key = previous_keys
         .first()
         .ok_or_else(|| anyhow!("No signing key available"))?;
-    let pk = signing_key.get_public_keymultibase()?;
+    let pk = signing_key.get_public_multikey()?;
 
     let services: Vec<serde_json::Value> = (0..num_services)
         .map(|i| {

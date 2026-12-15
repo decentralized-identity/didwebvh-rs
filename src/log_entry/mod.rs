@@ -7,10 +7,7 @@ use crate::{
     parameters::Parameters,
     witness::Witnesses,
 };
-use affinidi_data_integrity::{
-    DataIntegrityProof, VerifyOptions, crypto_suites::CryptoSuite, did_vm::ResolvedKey,
-};
-use affinidi_secrets_resolver::secrets::KeyType;
+use affinidi_data_integrity::{DataIntegrityProof, VerifyOptions, did_vm::ResolvedKey};
 use affinidi_time::Rfc3339Timestamp;
 use base58::ToBase58;
 use serde::{Deserialize, Serialize};
@@ -70,31 +67,26 @@ pub trait PublicKey {
     fn get_public_key_bytes(&self) -> Result<Vec<u8>, DIDWebVHError>;
 }
 
-/// Enforces the didwebvh 1.0 shape constraints on a witness proof before
-/// cryptographic verification: cryptosuite must be `eddsa-jcs-2022` (unless
-/// the caller widened the allowed set via [`WitnessVerifyOptions`]), and
-/// `proofPurpose` must be `assertionMethod`, and the cryptosuite must take
-/// the type of the did:key that signed (an ML-DSA-65 key only with an
-/// ML-DSA-65 suite, and so on). Returns an error mentioning the exact
-/// violation — the spec is unambiguous here, so silent acceptance would hide
-/// real interop bugs.
+/// Enforces the didwebvh shape constraints on a witness proof before
+/// cryptographic verification, for an entry whose active version is
+/// `version`: `proofPurpose` must be `assertionMethod`, and the cryptosuite
+/// must be the one `version` binds to the witness key's type
+/// ([`crate::Version::suite_for_key`]: `eddsa-jcs-2022` for Ed25519; under
+/// `did:webvh:1.1` also `mldsa44-jcs-2024` / `mldsa65-jcs-2024` for ML-DSA-44
+/// / -65) — or a suite the caller opted into through [`WitnessVerifyOptions`],
+/// which still has to take the key's type. Returns an error mentioning the
+/// exact violation — the spec is unambiguous here, so silent acceptance would
+/// hide real interop bugs.
 ///
 /// [`WitnessVerifyOptions`]: crate::witness::WitnessVerifyOptions
 pub(crate) fn enforce_witness_proof_shape(
     proof: &DataIntegrityProof,
+    version: crate::Version,
     options: &crate::witness::WitnessVerifyOptions,
 ) -> Result<(), DIDWebVHError> {
-    if !options.suite_is_allowed(proof.cryptosuite) {
-        return Err(DIDWebVHError::WitnessProofError(format!(
-            "witness proof uses cryptosuite {:?}, but the didwebvh 1.0 spec \
-             requires eddsa-jcs-2022 (add to WitnessVerifyOptions::extra_allowed_suites \
-             to accept non-spec suites explicitly)",
-            proof.cryptosuite
-        )));
-    }
     if proof.proof_purpose != "assertionMethod" {
         return Err(DIDWebVHError::WitnessProofError(format!(
-            "witness proof has proofPurpose '{}', but the didwebvh 1.0 spec \
+            "witness proof has proofPurpose '{}', but the didwebvh spec \
              requires 'assertionMethod'",
             proof.proof_purpose
         )));
@@ -104,6 +96,17 @@ pub(crate) fn enforce_witness_proof_shape(
     // an ML-DSA-65 key with `mldsa87-jcs-2024` (or any other suite the caller
     // allowed) and hand the bytes to a verifier they were not made for.
     let key = resolve_proof_key(proof)?;
+    if version.suite_for_key(key.key_type) == Some(proof.cryptosuite) {
+        return Ok(());
+    }
+    if !options.extra_allowed_suites.contains(&proof.cryptosuite) {
+        return Err(DIDWebVHError::WitnessProofError(format!(
+            "witness proof uses cryptosuite {:?} with a {:?} key, which {version} \
+             does not permit (add to WitnessVerifyOptions::extra_allowed_suites \
+             to accept non-spec suites explicitly)",
+            proof.cryptosuite, key.key_type
+        )));
+    }
     proof
         .cryptosuite
         .validate_key_type(key.key_type)
@@ -114,44 +117,6 @@ pub(crate) fn enforce_witness_proof_shape(
             ))
         })?;
     Ok(())
-}
-
-/// The one cryptosuite a log-entry proof may use with a key of `key_type`,
-/// or `None` when no suite is accepted for that key type.
-///
-/// didwebvh 1.0 mandates `eddsa-jcs-2022` (an Ed25519 key). The
-/// `experimental-pqc` feature adds one JCS suite per post-quantum parameter
-/// set, each bound to its own key type, so no key is accepted under another
-/// parameter set's suite:
-///
-/// | key type           | cryptosuite          | defined by |
-/// |--------------------|----------------------|------------|
-/// | ML-DSA-44          | `mldsa44-jcs-2024`   | W3C Quantum-Resistant Cryptosuites draft |
-/// | ML-DSA-65          | `mldsa65-jcs-2024`   | W3C Quantum-Resistant Cryptosuites draft |
-/// | ML-DSA-87          | `mldsa87-jcs-2024`   | the Affinidi TDK, **not** W3C |
-/// | SLH-DSA-SHA2-128s  | `slhdsa128-jcs-2024` | W3C `di-quantum-safe` v0.3 |
-///
-/// The W3C Quantum-Resistant Cryptosuites draft
-/// (<https://w3c.github.io/vc-di-quantum-resistant/>, the successor to
-/// `di-quantum-safe` v0.3) defines ML-DSA-44 and ML-DSA-65 suites only.
-/// `mldsa87-jcs-2024` is the Affinidi TDK's suite (ML-DSA-87 over JCS,
-/// SHA-512, base58btc `proofValue`), adopted by its ecosystem; it follows the
-/// draft's naming pattern but no W3C document defines it.
-///
-/// RDFC suites are never accepted: didwebvh 1.0 mandates JCS.
-pub(crate) fn log_entry_suite_for_key(key_type: KeyType) -> Option<CryptoSuite> {
-    match key_type {
-        KeyType::Ed25519 => Some(CryptoSuite::EddsaJcs2022),
-        #[cfg(feature = "experimental-pqc")]
-        KeyType::MlDsa44 => Some(CryptoSuite::MlDsa44Jcs2024),
-        #[cfg(feature = "experimental-pqc")]
-        KeyType::MlDsa65 => Some(CryptoSuite::MlDsa65Jcs2024),
-        #[cfg(feature = "experimental-pqc")]
-        KeyType::MlDsa87 => Some(CryptoSuite::MlDsa87Jcs2024),
-        #[cfg(feature = "experimental-pqc")]
-        KeyType::SlhDsaSha2_128s => Some(CryptoSuite::SlhDsa128Jcs2024),
-        _ => None,
-    }
 }
 
 /// Decodes a proof's did:key verificationMethod into its key type and bytes.
@@ -292,7 +257,8 @@ macro_rules! impl_log_entry_common {
                 options: &crate::witness::WitnessVerifyOptions,
             ) -> Result<bool, DIDWebVHError> {
                 use crate::log_entry::PublicKey;
-                crate::log_entry::enforce_witness_proof_shape(witness_proof, options)?;
+                let version = options.version_of(&self.version_id, crate::Version::V1_0);
+                crate::log_entry::enforce_witness_proof_shape(witness_proof, version, options)?;
                 witness_proof
                     .verify_with_public_key(
                         &serde_json::json!({"versionId": &self.version_id}),
@@ -400,18 +366,18 @@ impl LogEntry {
         })?;
 
         // Step 2: Detect method version
-        let version = if let Some(parameters) = values.get("parameters") {
-            if let Some(method) = parameters.get("method") {
-                if let Some(method) = method.as_str() {
-                    Version::try_from(method).unwrap_or(version.unwrap_or_default())
-                } else {
-                    version.unwrap_or_default()
-                }
-            } else {
-                version.unwrap_or_default()
+        // didwebvh: a `method` value the resolver does not support MUST
+        // terminate resolution — never silently downgraded or defaulted.
+        let version = match values.get("parameters").and_then(|p| p.get("method")) {
+            Some(method) => {
+                let method = method.as_str().ok_or_else(|| {
+                    DIDWebVHError::LogEntryError("parameters.method must be a string".to_string())
+                })?;
+                Version::try_from(method).map_err(|_| {
+                    DIDWebVHError::LogEntryError(format!("Unsupported didwebvh method ({method})"))
+                })?
             }
-        } else {
-            version.unwrap_or_default()
+            None => version.unwrap_or_default(),
         };
 
         // Step 3: Deserialize using the LogEntry method version
@@ -468,6 +434,13 @@ impl LogEntry {
                     ))
                 }
             }
+            // v1.1 log entries have the v1.0 shape; what differs is the
+            // processing rules, which follow the active `method`.
+            Version::V1_1 => Ok(LogEntry::Spec1_0(
+                serde_json::from_value::<LogEntry1_0>(values).map_err(|e| {
+                    DIDWebVHError::LogEntryError(format!("Failed to parse LogEntry: {e}"))
+                })?,
+            )),
             _ => Err(DIDWebVHError::LogEntryError(format!(
                 "Version ({version}) is not supported!"
             ))),
@@ -477,7 +450,15 @@ impl LogEntry {
     /// Get the WebVH Specification version for this LogEntry
     pub fn get_webvh_version(&self) -> Version {
         match self {
-            LogEntry::Spec1_0(_) => Version::V1_0,
+            // The entry's own `method`, when it states one. An entry that
+            // states none inherits the active method, which only the
+            // validated parameters know (`LogEntryState::validated_parameters`).
+            LogEntry::Spec1_0(entry) => entry
+                .parameters
+                .method
+                .as_deref()
+                .and_then(|m| Version::try_from(m).ok())
+                .unwrap_or(Version::V1_0),
             LogEntry::Spec1_0Pre(_) => Version::V1_0Pre,
         }
     }
@@ -488,7 +469,7 @@ impl LogEntry {
         version: Version,
     ) -> Result<LogEntry, DIDWebVHError> {
         match version {
-            Version::V1_0 => serde_json::from_str::<LogEntry1_0>(input)
+            Version::V1_0 | Version::V1_1 => serde_json::from_str::<LogEntry1_0>(input)
                 .map(LogEntry::Spec1_0)
                 .map_err(|e| {
                     DIDWebVHError::LogEntryError(format!("Failed to parse LogEntry: {e}"))
@@ -570,7 +551,8 @@ impl LogEntry {
         witness_proof: &DataIntegrityProof,
         options: &crate::witness::WitnessVerifyOptions,
     ) -> Result<bool, DIDWebVHError> {
-        enforce_witness_proof_shape(witness_proof, options)?;
+        let version = options.version_of(self.get_version_id(), self.get_webvh_version());
+        enforce_witness_proof_shape(witness_proof, version, options)?;
         // Verify the Data Integrity Proof against the Signing Document
         witness_proof
             .verify_with_public_key(
@@ -609,7 +591,10 @@ impl LogEntry {
         webvh_version: Version,
     ) -> Result<LogEntry, DIDWebVHError> {
         match webvh_version {
-            Version::V1_0 => LogEntry1_0::create(version_id, version_time, parameters, state),
+            // v1.1 entries have the v1.0 shape.
+            Version::V1_0 | Version::V1_1 => {
+                LogEntry1_0::create(version_id, version_time, parameters, state)
+            }
             Version::V1_0Pre => Err(DIDWebVHError::LogEntryError(
                 "WebVH Version must be 1.0 or higher".to_string(),
             )),

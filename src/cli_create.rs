@@ -548,7 +548,7 @@ pub async fn interactive_create_did(
     for k in &auth_keys {
         println!(
             "\t{}",
-            style(k.get_public_keymultibase().map_err(map_key_err)?).color256(141)
+            style(k.get_public_multikey().map_err(map_key_err)?).color256(141)
         );
     }
     println!();
@@ -615,12 +615,24 @@ pub async fn interactive_create_did(
     let update_keys: Vec<Multibase> = auth_keys
         .iter()
         .map(|k| {
-            k.get_public_keymultibase()
+            k.get_public_multikey()
                 .map(Multibase::new)
                 .map_err(map_key_err)
         })
         .collect::<Result<_, _>>()?;
     parameters.update_keys = Some(Arc::new(update_keys));
+
+    // did:webvh 1.0 permits Ed25519 update keys only. A post-quantum update
+    // key needs 1.1 (built with `experimental-pqc`); a key no version permits
+    // is refused when the entry is signed.
+    let permits_all = |v: crate::Version| {
+        auth_keys
+            .iter()
+            .all(|k| v.suite_for_key(k.get_key_type()).is_some())
+    };
+    if !permits_all(crate::Version::V1_0) && permits_all(crate::Version::V1_1) {
+        parameters.method = Some(crate::Version::V1_1);
+    }
 
     // Portable
     let portable = match config.portable {
@@ -637,7 +649,7 @@ pub async fn interactive_create_did(
             let hashes = keys
                 .iter()
                 .map(|k| {
-                    k.get_public_keymultibase_hash()
+                    k.get_public_multikey_hash()
                         .map(Multibase::new)
                         .map_err(map_key_err)
                 })
@@ -774,7 +786,7 @@ fn build_verification_methods(
     for (i, vm) in vms.into_iter().enumerate() {
         let id = vm.id.unwrap_or_else(|| format!("{webvh_did}#key-{i}"));
 
-        let public_key = vm.secret.get_public_keymultibase().map_err(map_key_err)?;
+        let public_key = vm.secret.get_public_multikey().map_err(map_key_err)?;
 
         let vm_json = json!({
             "id": &id,
@@ -1089,7 +1101,7 @@ fn prompt_verification_methods(
         let vm = json!({
             "id": vm_id.clone(),
             "type": "Multikey",
-            "publicKeyMultibase": secret.get_public_keymultibase().map_err(map_key_err)?,
+            "publicKeyMultibase": secret.get_public_multikey().map_err(map_key_err)?,
             "controller": webvh_did
         });
 
