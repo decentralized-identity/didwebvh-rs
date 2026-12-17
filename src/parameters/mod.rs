@@ -15,6 +15,7 @@ use serde::{Deserialize, Serialize};
 use std::sync::Arc;
 use tracing::debug;
 
+pub(crate) mod double_option;
 pub(crate) mod spec_1_0;
 pub(crate) mod spec_1_0_pre;
 
