@@ -2,6 +2,18 @@
 
 ## Unreleased
 
+### Release 0.11.1 — drop the serde_with dependency
+
+#### Changed
+
+- **No `serde_with` dependency.** The five `Option<Option<T>>` parameters
+  that tell an absent field from a `null` one (`updateKeys`,
+  `nextKeyHashes`, `witness`, `watchers`, `ttl`) are now read and written by
+  a small crate-private module, with the same JSON forms as before.
+  `serde_with` listed chrono as an optional dependency, so it put chrono,
+  which is unmaintained (RUSTSEC-2026-0543), in every consumer's
+  `Cargo.lock` even though nothing compiled it.
+
 ### Release 0.11.0 — did:webvh v1.1 post-quantum rules (`experimental-pqc`)
 
 Aligns the `experimental-pqc` feature with the did:webvh v1.1 draft
