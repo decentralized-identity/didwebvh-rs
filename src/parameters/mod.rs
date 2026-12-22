@@ -17,6 +17,7 @@ use std::collections::BTreeSet;
 use std::sync::Arc;
 use tracing::debug;
 
+pub(crate) mod double_option;
 pub(crate) mod spec_1_0;
 pub(crate) mod spec_1_0_pre;
 pub(crate) mod spec_1_1;
@@ -806,7 +807,7 @@ impl Parameters {
         let key =
             key_auth::ProofKey::from_verification_method(&format!("did:key:{multikey}#{multikey}"))
                 .map_err(|e| DIDWebVHError::parameter("witness", format!("witness ({id}): {e}")))?;
-        if key_auth::v1_1_suite_for_key(key.key_type).is_none() {
+        if Version::V1_1.suite_for_key(key.key_type).is_none() {
             return Err(DIDWebVHError::parameter(
                 "witness",
                 format!(

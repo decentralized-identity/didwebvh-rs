@@ -5,15 +5,19 @@
 //! consumers. Each example pulls this in with
 //! `#[path = "common/suite.rs"] mod suite;`.
 //!
-//! Classical suites are always available. PQC suites (`ml-dsa-44`,
-//! `ml-dsa-65`, `ml-dsa-87`, `slh-dsa-128`) are gated on the `experimental-pqc` Cargo feature —
+//! Classical suites are always available. The post-quantum suites did:webvh
+//! 1.1 (draft) permits, `ml-dsa-44` and `ml-dsa-65`, are gated on the
+//! `experimental-v1_1` Cargo feature —
 //! the clap variant literally does not exist without the feature, so
 //! passing `--key-type ml-dsa-44` on a build without the feature fails
 //! at argument parsing with a clear "invalid value" rather than a
 //! cryptic runtime error.
 
-use affinidi_secrets_resolver::secrets::KeyType;
+use std::sync::Arc;
+
+use affinidi_secrets_resolver::secrets::{KeyType, Secret};
 use clap::ValueEnum;
+use didwebvh_rs::{Multibase, Version, parameters::Parameters};
 
 /// Cryptographic suites that examples can generate keys for.
 ///
@@ -35,31 +39,18 @@ pub enum Suite {
     /// secp256k1. Bitcoin / Ethereum ecosystems.
     #[value(name = "secp256k1")]
     Secp256k1,
-    /// ML-DSA-44 (FIPS 204). Post-quantum signing.
+    /// ML-DSA-44 (FIPS 204). Post-quantum signing with `mldsa44-jcs-2024`.
     ///
-    /// Experimental — not yet in the didwebvh 1.0 spec. Interop-test only.
-    #[cfg(feature = "experimental-pqc")]
+    /// did:webvh 1.1 (draft) — experimental.
+    #[cfg(feature = "experimental-v1_1")]
     #[value(name = "ml-dsa-44")]
     MlDsa44,
     /// ML-DSA-65 (FIPS 204). Post-quantum signing with `mldsa65-jcs-2024`.
     ///
-    /// Experimental — not yet in the didwebvh 1.0 spec. Interop-test only.
-    #[cfg(feature = "experimental-pqc")]
+    /// did:webvh 1.1 (draft) — experimental.
+    #[cfg(feature = "experimental-v1_1")]
     #[value(name = "ml-dsa-65")]
     MlDsa65,
-    /// ML-DSA-87 (FIPS 204). Post-quantum signing with `mldsa87-jcs-2024`,
-    /// the Affinidi TDK suite (not defined by W3C).
-    ///
-    /// Experimental — not yet in the didwebvh 1.0 spec. Interop-test only.
-    #[cfg(feature = "experimental-pqc")]
-    #[value(name = "ml-dsa-87")]
-    MlDsa87,
-    /// SLH-DSA-SHA2-128s (FIPS 205). Post-quantum signing, stateless hash-based.
-    ///
-    /// Experimental — not yet in the didwebvh 1.0 spec. Interop-test only.
-    #[cfg(feature = "experimental-pqc")]
-    #[value(name = "slh-dsa-128")]
-    SlhDsa128,
 }
 
 impl Suite {
@@ -71,14 +62,64 @@ impl Suite {
             Self::P256 => KeyType::P256,
             Self::P384 => KeyType::P384,
             Self::Secp256k1 => KeyType::Secp256k1,
-            #[cfg(feature = "experimental-pqc")]
+            #[cfg(feature = "experimental-v1_1")]
             Self::MlDsa44 => KeyType::MlDsa44,
-            #[cfg(feature = "experimental-pqc")]
+            #[cfg(feature = "experimental-v1_1")]
             Self::MlDsa65 => KeyType::MlDsa65,
-            #[cfg(feature = "experimental-pqc")]
-            Self::MlDsa87 => KeyType::MlDsa87,
-            #[cfg(feature = "experimental-pqc")]
-            Self::SlhDsa128 => KeyType::SlhDsaSha2_128s,
+        }
+    }
+
+    /// The did:webvh version a DID signed with this suite's keys needs:
+    /// did:webvh 1.0 permits Ed25519 only; the post-quantum suites need 1.1.
+    #[must_use]
+    pub fn method(self) -> Version {
+        match self {
+            #[cfg(feature = "experimental-v1_1")]
+            Self::MlDsa44 | Self::MlDsa65 => Version::V1_1,
+            _ => Version::V1_0,
+        }
+    }
+
+    /// Parameters for a DID's first entry, signed by `signer`.
+    ///
+    /// did:webvh 1.0 names the signer in `updateKeys`. Version 1.1 has no
+    /// `updateKeys`: the first entry's signer is bound into the SCID, and
+    /// `nextKeyHashes` commits to `next`, the key that signs the next entry.
+    ///
+    /// # Panics
+    /// If a key can't be encoded; fine in an example.
+    #[must_use]
+    #[allow(dead_code)] // not every example uses it
+    pub fn genesis_parameters(self, signer: &Secret, next: &Secret) -> Parameters {
+        let method = self.method();
+        if method.is_v1_1_or_later() {
+            Parameters {
+                method: Some(method),
+                next_key_hashes: Some(Arc::new(vec![Multibase::new(
+                    next.get_public_multikey_hash().unwrap(),
+                )])),
+                ..Default::default()
+            }
+        } else {
+            Parameters {
+                method: Some(method),
+                update_keys: Some(Arc::new(vec![Multibase::new(
+                    signer.get_public_multikey().unwrap(),
+                )])),
+                ..Default::default()
+            }
+        }
+    }
+
+    /// Which key signs the entry after the first: `next` under the 1.1 key
+    /// model, the same `signer` under 1.0.
+    #[must_use]
+    #[allow(dead_code)] // not every example updates its DID
+    pub fn second_signer(self, signer: Secret, next: Secret) -> Secret {
+        if self.method().is_v1_1_or_later() {
+            next
+        } else {
+            signer
         }
     }
 }

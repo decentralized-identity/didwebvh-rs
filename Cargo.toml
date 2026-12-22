@@ -1,6 +1,6 @@
 [package]
 name = "didwebvh-rs"
-version = "0.11.0"
+version = "0.12.0"
 description = "Implementation of the did:webvh method in Rust"
 repository = "https://github.com/decentralized-identity/didwebvh-rs"
 edition = "2024"
@@ -37,38 +37,32 @@ arbitrary = ["dep:arbitrary"]
 # Requires a nightly toolchain; keeping it off by default is what lets
 # `--all-targets` succeed on stable.
 nightly = []
-# Experimental post-quantum cryptosuites (ML-DSA-{44,65,87}, SLH-DSA-128).
-# Not yet in the didwebvh 1.0 spec — enable only for interop testing with
-# other PQC-aware implementations. See README "Experimental PQC support"
-# for a worked example.
-#
-# Runtime companion: `WitnessVerifyOptions::extra_allowed_suites` widens
-# the accepted witness cryptosuite set at runtime without rebuilding,
-# useful when a consumer wants PQC on the resolve path but doesn't want
-# to ship a PQC-generating build.
+# The post-quantum cryptosuites and key types (ML-DSA, SLH-DSA). On its own
+# this changes nothing a log may contain: did:webvh 1.0 permits Ed25519 only.
+# It lets a caller accept a witness cryptosuite the active version does not
+# permit, through `WitnessVerifyOptions::extra_allowed_suites`. The draft
+# versions below, which do permit ML-DSA, turn it on.
 experimental-pqc = [
   "affinidi-data-integrity/post-quantum",
   "affinidi-secrets-resolver/post-quantum",
 ]
-# did:webvh v1.1 (DRAFT — decentralized-identity/didwebvh PR #325, unmerged).
-# Accepts and creates `did:webvh:1.1` logs: no `updateKeys`, signing keys bound
-# into the SCID and authorized by `nextKeyHashes`, ML-DSA-44/65 proofs
-# (base64url multikeys) for log entries and witnesses, the post-quantum
-# ratchet, and the 1.0 -> 1.1 upgrade. Without it, a log that declares
-# `did:webvh:1.1` is rejected as unsupported. Independent of
-# `experimental-pqc`: enabling this does NOT widen what 1.0 entries accept.
-experimental-v1_1 = [
-  "affinidi-data-integrity/post-quantum",
-  "affinidi-secrets-resolver/post-quantum",
-]
+# did:webvh v1.1 (DRAFT: decentralized-identity/didwebvh PR #325, unmerged).
+# Reads and writes `did:webvh:1.1` logs. Without it, a log that declares
+# `did:webvh:1.1` is refused as unsupported. See README "did:webvh v1.1".
+experimental-v1_1 = ["experimental-pqc"]
 
 [dependencies]
-affinidi-data-integrity = { version = ">=0.10.2, <0.12" }
-affinidi-did-common = ">=0.6, <0.7"
+# One generation only: `Signer` is re-exported and log entries carry
+# `DataIntegrityProof`, so a caller and this crate must share one copy. A range
+# across two generations let a lock keep this crate on the old one (see 0.10.1
+# and 0.8.6 in CHANGELOG.md).
+affinidi-data-integrity = "0.11.1"
+affinidi-did-common = ">=0.6.5, <0.7"
+# did:key verification-method ids (`#vm` for ML-DSA / SLH-DSA,
+# w3c-ccg/did-key-spec#78).
+affinidi-encoding = "0.2.4"
 affinidi-time = "0.1"
 affinidi-secrets-resolver = ">=0.7.3, <0.8"
-# Canonical (W3C) multikey encodings: base64url for ML-DSA, base58btc otherwise.
-affinidi-encoding = ">=0.2.2, <0.3"
 
 ahash = { version = "0.8", features = ["serde"] }
 arbitrary = { version = "1", features = ["derive"], optional = true }
@@ -78,7 +72,6 @@ reqwest = { version = "0.13", optional = true }
 serde = { version = "1.0", features = ["derive", "rc"] }
 serde_json = "1.0"
 serde_json_canonicalizer = "0.4"
-serde_with = "3.20"
 sha2 = "0.11"
 ssi = { version = "0.16", features = ["secp384r1"], optional = true }
 thiserror = "2.0"

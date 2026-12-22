@@ -2,7 +2,7 @@
 
 ## Unreleased
 
-### Release 0.11.0 — experimental did:webvh v1.1 (breaking)
+### Release 0.12.0 — experimental did:webvh v1.1 (breaking)
 
 #### Added
 
@@ -90,6 +90,110 @@
   Quantum-Resistant Cryptosuites draft requires, so v1.1 ML-DSA-44 entries
   were non-conformant and slow to verify (base58 decoding is quadratic).
   Proofs written as base58btc still verify.
+
+### Release 0.11.1 — drop the serde_with dependency
+
+#### Changed
+
+- **No `serde_with` dependency.** The five `Option<Option<T>>` parameters
+  that tell an absent field from a `null` one (`updateKeys`,
+  `nextKeyHashes`, `witness`, `watchers`, `ttl`) are now read and written by
+  a small crate-private module, with the same JSON forms as before.
+  `serde_with` listed chrono as an optional dependency, so it put chrono,
+  which is unmaintained (RUSTSEC-2026-0543), in every consumer's
+  `Cargo.lock` even though nothing compiled it.
+
+### Release 0.11.0 — did:webvh v1.1 post-quantum rules (`experimental-pqc`)
+
+Aligns the `experimental-pqc` feature with the did:webvh v1.1 draft
+(decentralized-identity/didwebvh#324), with post-quantum verification
+methods as w3c-ccg/did-key-spec#78 defines them (`did:key:u…#vm`).
+
+#### Added
+
+- **`Version::V1_1` (`did:webvh:1.1`).** Parsed and written with the
+  `experimental-pqc` feature; same log-entry shape as 1.0. A DID opts in on
+  its first entry or upgrades on a later one, and never moves back.
+- **`Version::suite_for_key` and `Version::permitted_suites`** — the
+  cryptosuite table of each version: 1.0 permits `eddsa-jcs-2022`; 1.1 adds
+  `mldsa44-jcs-2024` (ML-DSA-44) and `mldsa65-jcs-2024` (ML-DSA-65), for
+  log-entry and witness proofs alike.
+- **`WitnessVerifyOptions::check_proof_shape_for(proof, version)`** — the
+  witness-proof shape check for an entry of a given version.
+
+#### Changed (breaking)
+
+- **An unknown `method` is refused.** It used to be read silently as
+  `did:webvh:1.0`; the spec requires resolution to stop.
+- **The cryptosuite a proof may use follows the active `method`**, not the
+  build feature. With `experimental-pqc`, an ML-DSA proof on a
+  `did:webvh:1.0` entry is now refused (v1.1 failure example 8), and
+  `mldsa87-jcs-2024` and `slhdsa128-jcs-2024` are refused under every
+  version (v1.1 lists `mldsa87-jcs-2024` as pending and SLH-DSA not at all).
+  `create_log_entry` refuses a signer the version does not permit, and signs
+  with the version's suite for the key.
+- **Once an entry has a post-quantum proof, every later entry must have
+  one** (v1.1 §"Post-Quantum Proofs"), on creation and on resolution.
+- **Every proof of a proof set is verified** (cryptosuite, purpose,
+  authorization, signature), and a key may sign only one of them. Only the
+  first proof was checked before.
+- **Witness proofs follow the version of the entry they cover**: under 1.1
+  an ML-DSA-44 / -65 witness proof needs no `extra_allowed_suites` opt-in.
+- **Validated parameters carry the active `method`**
+  (`LogEntryState::validated_parameters.method`), inherited from earlier
+  entries, and `LogEntry::get_webvh_version` reports an entry's own
+  `method` (`did:webvh:1.1` as `V1_1`).
+- **The CLI writes multikeys in the encoding their type requires**
+  (`get_public_multikey`): base64url (`u`) for ML-DSA update keys and
+  `nextKeyHashes` inputs, as v1.1 requires; base58btc for Ed25519 as
+  before. Base58btc ML-DSA keys in existing logs still authorize. The CLI
+  creates a `did:webvh:1.1` DID when it is given post-quantum update keys.
+
+#### Fixed
+
+- The `generate_history` example looked up a post-quantum witness's secret
+  under `did:key:u…#u…`; it now uses `Witness::as_did_key` (`#vm`).
+- `fuzz/Cargo.lock` resolves the dependency floors 0.10.2 raised.
+
+### Release 0.10.2 — did:key `#vm` verification methods for ML-DSA / SLH-DSA
+
+Follows w3c-ccg/did-key-spec#78: an ML-DSA or SLH-DSA did:key uses the
+base64url (`u`) header and the fixed `#vm` verification-method fragment
+(`did:key:u…#vm`), so a multi-kilobyte key is not repeated in every proof's
+`verificationMethod`. Classical keys keep `did:key:z…#z…`.
+
+#### Changed
+
+- **`generate_did_key` (`experimental-pqc`) produces `did:key:u…` DIDs and sets
+  the secret's id to `did:key:u…#vm`.** It produced `did:key:z…#z…` before,
+  which affinidi-did-common 0.6.5 and affinidi-data-integrity 0.11.1 refuse.
+- **Log-entry proof authorization reads the key from the did:key DID, not the
+  fragment, and checks the fragment against the key type.** `#vm` is accepted
+  for ML-DSA / SLH-DSA, the multikey for every other key; the pre-#78
+  `did:key:u…#u…` form is still accepted. A proof whose DID and fragment name
+  different keys is still refused.
+- **A post-quantum signer matches its update key or `nextKeyHashes` entry in
+  either encoding** (`u` or `z`), so logs written with base58btc ML-DSA update
+  keys keep validating with `#vm` proofs.
+- **`Witness::as_did_key` returns `did:key:u…#vm` for a post-quantum witness.**
+  New `Witness::as_legacy_did_key` gives the `did:key:{mb}#{mb}` form, which
+  witness validation also looks up so older witness proofs still count.
+- Requires affinidi-did-common 0.6.5, affinidi-data-integrity 0.11.1,
+  affinidi-secrets-resolver 0.7.3 and affinidi-encoding 0.2.4 (new direct
+  dependency).
+
+### Release 0.10.1 — require affinidi-data-integrity 0.11
+
+#### Changed
+
+- Requires `affinidi-data-integrity` 0.11 (was `>=0.10.1, <0.12`). Its types
+  cross this crate's API (the prelude re-exports `Signer`, and log entries
+  carry `DataIntegrityProof`), so a lock that kept this crate on 0.10 beside a
+  caller on 0.11 (the Affinidi TDK 0.55 generation) built two copies and
+  failed to compile, as 0.8.5's ranges did before 0.8.6. A consumer that
+  requires 0.10.1 now pulls the 0.11 generation with it. Both lockfiles move
+  to it. No source change and no behaviour change.
+- README dependency snippets show 0.10.1 (they still showed 0.9.1).
 
 ### Release 0.10.0 — std time types; strictly increasing `versionTime` (breaking)
 

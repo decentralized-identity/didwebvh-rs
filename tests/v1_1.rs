@@ -600,7 +600,7 @@ async fn resolver_refuses_bad_suites_and_encodings() {
     // Writer refuses it ...
     assert_err_contains(
         append(&mut state_z, 1, base, |_| {}, &[&legacy]).await,
-        "encoding",
+        "not usable",
     );
     // ... and so does the resolver.
     let prev_z = &state_z.log_entries()[0].log_entry;
@@ -614,7 +614,7 @@ async fn resolver_refuses_bad_suites_and_encodings() {
     .await;
     assert_err_contains(
         resolve(&format!("{}\n{}", jsonl(&state_z), line(&bad))),
-        "encoding",
+        "could not resolve did:key",
     );
 }
 
@@ -923,9 +923,13 @@ async fn ml_dsa_witness_on_v1_1() {
 async fn v1_1_witness_ids_are_checked() {
     let k1 = key(KeyType::Ed25519);
     let next = key(KeyType::Ed25519);
-    let (legacy_did, _) = generate_did_key(KeyType::MlDsa44).unwrap();
+    let (_, pq) = generate_did_key(KeyType::MlDsa44).unwrap();
+    let legacy_did = format!("did:key:{}", pq.get_public_keymultibase().unwrap());
     let (p256_did, _) = generate_did_key(KeyType::P256).unwrap();
-    for (id, needle) in [(legacy_did, "encoding"), (p256_did, "does not permit")] {
+    for (id, needle) in [
+        (legacy_did, "could not resolve did:key"),
+        (p256_did, "does not permit"),
+    ] {
         let mut params = v1_1_params(&[&next]);
         params.witness = Some(Arc::new(Witnesses::Value {
             threshold: 1,

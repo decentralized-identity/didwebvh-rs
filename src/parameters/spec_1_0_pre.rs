@@ -35,7 +35,7 @@ pub struct Parameters1_0Pre {
     #[serde(
         default,                                    // <- important for deserialization
         skip_serializing_if = "Option::is_none",    // <- important for serialization
-        with = "::serde_with::rust::double_option",
+        with = "crate::parameters::double_option",
     )]
     pub update_keys: Option<Option<Arc<Vec<Multibase>>>>,
 
@@ -47,7 +47,7 @@ pub struct Parameters1_0Pre {
     #[serde(
         default,                                    // <- important for deserialization
         skip_serializing_if = "Option::is_none",    // <- important for serialization
-        with = "::serde_with::rust::double_option",
+        with = "crate::parameters::double_option",
     )]
     pub next_key_hashes: Option<Option<Arc<Vec<Multibase>>>>,
 
@@ -55,7 +55,7 @@ pub struct Parameters1_0Pre {
     #[serde(
         default,                                    // <- important for deserialization
         skip_serializing_if = "Option::is_none",    // <- important for serialization
-        with = "::serde_with::rust::double_option",
+        with = "crate::parameters::double_option",
     )]
     pub witness: Option<Option<Arc<Witnesses>>>,
 
@@ -63,7 +63,7 @@ pub struct Parameters1_0Pre {
     #[serde(
         default,                                    // <- important for deserialization
         skip_serializing_if = "Option::is_none",    // <- important for serialization
-        with = "::serde_with::rust::double_option",
+        with = "crate::parameters::double_option",
     )]
     pub watchers: Option<Option<Arc<Vec<String>>>>,
 
@@ -75,7 +75,7 @@ pub struct Parameters1_0Pre {
     #[serde(
         default,                                    // <- important for deserialization
         skip_serializing_if = "Option::is_none",    // <- important for serialization
-        with = "::serde_with::rust::double_option",
+        with = "crate::parameters::double_option",
     )]
     pub ttl: Option<Option<u32>>,
 }

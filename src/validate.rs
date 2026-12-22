@@ -295,6 +295,24 @@ impl DIDWebVHState {
             .witness_version
             .retain(|_, (version_id, _, _)| valid_version_ids.contains(version_id.as_str()));
 
+        // Each entry's active version, so every witness proof is held to the
+        // cryptosuites of the entry it covers.
+        let mut options = options.clone();
+        options.entry_versions = std::sync::Arc::new(
+            self.log_entries
+                .iter()
+                .map(|e| {
+                    (
+                        e.get_version_id().to_string(),
+                        e.validated_parameters
+                            .method
+                            .unwrap_or_else(|| e.log_entry.get_webvh_version()),
+                    )
+                })
+                .collect(),
+        );
+        let options = &options;
+
         // Step 4: Validate the witness proofs
         for log_entry in self.log_entries.iter_mut() {
             debug!("Witness Proof Validating: {}", log_entry.get_version_id());

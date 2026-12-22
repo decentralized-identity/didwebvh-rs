@@ -158,9 +158,55 @@ impl Version {
         }
     }
 
+    /// Every cryptosuite a log-entry or witness proof may use under this
+    /// version (see [`Self::suite_for_key`] for which key type takes which).
+    pub fn permitted_suites(&self) -> Vec<affinidi_data_integrity::crypto_suites::CryptoSuite> {
+        use affinidi_data_integrity::crypto_suites::CryptoSuite;
+        #[cfg(feature = "experimental-pqc")]
+        if self.is_v1_1_or_later() {
+            return vec![
+                CryptoSuite::EddsaJcs2022,
+                CryptoSuite::MlDsa44Jcs2024,
+                CryptoSuite::MlDsa65Jcs2024,
+            ];
+        }
+        vec![CryptoSuite::EddsaJcs2022]
+    }
+
+    /// The cryptosuite a proof signed by a key of `key_type` must use under
+    /// this version, for log-entry and witness proofs alike, or `None` when
+    /// this version permits no proof by that key type.
+    ///
+    /// | version       | key type  | cryptosuite        |
+    /// |---------------|-----------|--------------------|
+    /// | 1.0           | Ed25519   | `eddsa-jcs-2022`   |
+    /// | 1.1 and later | Ed25519   | `eddsa-jcs-2022`   |
+    /// | 1.1 and later | ML-DSA-44 | `mldsa44-jcs-2024` |
+    /// | 1.1 and later | ML-DSA-65 | `mldsa65-jcs-2024` |
+    ///
+    /// The drafts reserve `mldsa87-jcs-2024` as *pending* (not yet defined by
+    /// the W3C Quantum-Resistant Cryptosuites draft) and require resolvers to
+    /// reject it until it is; SLH-DSA is not listed. RDFC suites are never
+    /// permitted: didwebvh mandates JCS.
+    pub fn suite_for_key(
+        &self,
+        key_type: affinidi_secrets_resolver::secrets::KeyType,
+    ) -> Option<affinidi_data_integrity::crypto_suites::CryptoSuite> {
+        use affinidi_data_integrity::crypto_suites::CryptoSuite;
+        use affinidi_secrets_resolver::secrets::KeyType;
+        match key_type {
+            KeyType::Ed25519 => Some(CryptoSuite::EddsaJcs2022),
+            #[cfg(feature = "experimental-pqc")]
+            KeyType::MlDsa44 if self.is_v1_1_or_later() => Some(CryptoSuite::MlDsa44Jcs2024),
+            #[cfg(feature = "experimental-pqc")]
+            KeyType::MlDsa65 if self.is_v1_1_or_later() => Some(CryptoSuite::MlDsa65Jcs2024),
+            _ => None,
+        }
+    }
+
     /// Is this a version whose entries follow the v1.1 key model (no
     /// `updateKeys`, SCID-bound genesis keys, `nextKeyHashes` authorization)?
-    pub(crate) fn is_v1_1_or_later(&self) -> bool {
+    pub fn is_v1_1_or_later(&self) -> bool {
         self.as_f32() >= 1.1
     }
 }
@@ -168,12 +214,11 @@ impl Version {
 /// Magic string used for first LogEntry
 pub const SCID_HOLDER: &str = "{SCID}";
 
-/// A checked signer of a new log entry: its canonical multikey and, for a
-/// v1.1 entry, the cryptosuite its proof must use (`None` keeps the v1.0
-/// default selection).
+/// A checked signer of a new log entry: its canonical multikey and the
+/// cryptosuite its proof must use.
 struct SignerKey {
     multikey: String,
-    cryptosuite: Option<affinidi_data_integrity::crypto_suites::CryptoSuite>,
+    cryptosuite: affinidi_data_integrity::crypto_suites::CryptoSuite,
 }
 
 /// Helper to safely get a mutable reference to a JSON object map.
@@ -589,7 +634,7 @@ impl DIDWebVHState {
 
         // Ensure that the signing keys are valid and authorized
         let signers = if webvh_version.is_v1_1_or_later() {
-            Self::check_signing_keys_v1_1(last_log_entry, signing_keys)?
+            Self::check_signing_keys_v1_1(webvh_version, last_log_entry, signing_keys)?
         } else {
             let [signing_key] = signing_keys else {
                 return Err(DIDWebVHError::LogEntryError(format!(
@@ -599,9 +644,19 @@ impl DIDWebVHState {
             };
             Self::check_signing_key(last_log_entry, parameters, *signing_key)?;
             let multikey = Self::extract_multibase_from_vm(signing_key.verification_method())?;
+            // Refuse a key the version does not permit rather than publish an
+            // entry no resolver will accept.
+            let suite = webvh_version
+                .suite_for_key(signing_key.key_type())
+                .ok_or_else(|| {
+                    DIDWebVHError::LogEntryError(format!(
+                        "{webvh_version} does not permit a {:?} signing key",
+                        signing_key.key_type(),
+                    ))
+                })?;
             vec![SignerKey {
                 multikey: key_auth::canonical_or_raw(multikey),
-                cryptosuite: None,
+                cryptosuite: suite,
             }]
         };
 
@@ -704,7 +759,7 @@ impl DIDWebVHState {
         let signer_multikeys: Vec<String> = signers.iter().map(|k| k.multikey.clone()).collect();
         let has_post_quantum_proof = signers
             .iter()
-            .any(|k| k.cryptosuite.is_some_and(key_auth::is_post_quantum_suite));
+            .any(|k| key_auth::is_post_quantum_suite(k.cryptosuite));
         validated_parameters.record_proof_keys(
             &new_params,
             &signer_multikeys,
@@ -715,10 +770,7 @@ impl DIDWebVHState {
         // without proofs, so they are made before any is added.
         let mut proofs = Vec::with_capacity(signing_keys.len());
         for (signing_key, signer) in signing_keys.iter().zip(&signers) {
-            let options = match signer.cryptosuite {
-                Some(suite) => SignOptions::new().with_cryptosuite(suite),
-                None => SignOptions::new(),
-            };
+            let options = SignOptions::new().with_cryptosuite(signer.cryptosuite);
             let proof = DataIntegrityProof::sign(&new_entry, *signing_key, options)
                 .await
                 .map_err(|e| {
@@ -767,6 +819,7 @@ impl DIDWebVHState {
     /// canonical multikeys and cryptosuites. See
     /// [`Self::create_log_entry_with_signers`] for the rules.
     fn check_signing_keys_v1_1(
+        webvh_version: Version,
         previous_log_entry: Option<&LogEntryState>,
         signing_keys: &[&dyn Signer],
     ) -> Result<Vec<SignerKey>, DIDWebVHError> {
@@ -781,7 +834,7 @@ impl DIDWebVHState {
             let key = key_auth::ProofKey::from_verification_method(vm).map_err(|e| {
                 DIDWebVHError::LogEntryError(format!("signing key ({vm}) is not usable: {e}"))
             })?;
-            let Some(suite) = key_auth::v1_1_suite_for_key(key.key_type) else {
+            let Some(suite) = webvh_version.suite_for_key(key.key_type) else {
                 return Err(DIDWebVHError::LogEntryError(format!(
                     "a {:?} key cannot sign a did:webvh:1.1 entry (Ed25519, ML-DSA-44 and \
                      ML-DSA-65 can)",
@@ -802,7 +855,7 @@ impl DIDWebVHState {
             }
             signers.push(SignerKey {
                 multikey: key.multikey,
-                cryptosuite: Some(suite),
+                cryptosuite: suite,
             });
         }
         if let Some(previous) = previous_log_entry {
@@ -1048,16 +1101,16 @@ impl DIDWebVHState {
             .map_err(|e| DIDWebVHError::DIDError(format!("Failed to deserialize state: {e}")))
     }
 
-    /// Extract the multibase key fragment from a verification method URI.
-    /// E.g. `"did:key:z6Mk...#z6Mk..."` → `"z6Mk..."` (the part after `#`).
+    /// Extract the multibase key a did:key verification method names, from
+    /// the DID (not the fragment, which is `vm` for ML-DSA / SLH-DSA).
+    /// E.g. `"did:key:z6Mk...#z6Mk..."` → `"z6Mk..."`, `"did:key:u...#vm"` →
+    /// `"u..."`.
     fn extract_multibase_from_vm(vm: &str) -> Result<&str, DIDWebVHError> {
-        vm.split_once('#')
-            .map(|(_, fragment)| fragment)
-            .ok_or_else(|| {
-                DIDWebVHError::LogEntryError(format!(
-                    "verification_method '{vm}' must contain '#' with multibase key"
-                ))
-            })
+        crate::did_key::vm_multikey(vm).map_err(|e| {
+            DIDWebVHError::LogEntryError(format!(
+                "verification_method '{vm}' must be a did:key verification method: {e}"
+            ))
+        })
     }
 
     /// Validates that `signing_key` is authorized to sign a log entry.

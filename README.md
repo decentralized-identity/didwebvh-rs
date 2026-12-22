@@ -5,7 +5,8 @@
 [![Rust](https://img.shields.io/badge/rust-1.95.0%2B-blue.svg?maxAge=3600)](https://github.com/decentralized-identity/didwebvh-rs)
 
 A complete implementation of the [did:webvh](https://identity.foundation/didwebvh/v1.0/)
-method in Rust. Supports version 1.0 spec.
+method in Rust. Supports version 1.0 spec, and — with the `experimental-pqc`
+feature — the post-quantum rules of the v1.1 draft.
 
 A helpful implementation site is the [webvh DID Method Information](https://didwebvh.info/)
 site
@@ -47,7 +48,7 @@ Add this to your `Cargo.toml`:
 
 ```toml
 [dependencies]
-didwebvh-rs = "0.11"
+didwebvh-rs = "0.12"
 ```
 
 Then:
@@ -161,7 +162,7 @@ To use the library without network support (e.g. for local file validation only)
 
 ```toml
 [dependencies]
-didwebvh-rs = { version = "0.11", default-features = false }
+didwebvh-rs = { version = "0.12", default-features = false }
 ```
 
 ## Convenience API
@@ -290,7 +291,7 @@ DID creation and management experience as the built-in wizard.
 
 ```toml
 [dependencies]
-didwebvh-rs = { version = "0.11", features = ["cli"] }
+didwebvh-rs = { version = "0.12", features = ["cli"] }
 ```
 
 ### Interactive DID Creation
@@ -527,7 +528,9 @@ impl Signer for MyKmsSigner {
     }
 
     fn verification_method(&self) -> &str {
-        // Must be "did:key:{multibase}#{multibase}" format
+        // Must be the key's did:key verification method:
+        // "did:key:{multibase}#{multibase}", or "did:key:u...#vm" for an
+        // ML-DSA / SLH-DSA key (w3c-ccg/did-key-spec#78)
         "did:key:z6Mk...#z6Mk..."
     }
 
@@ -578,86 +581,91 @@ to sign witness proofs outside of the full DID creation flow.
 
 ## Experimental PQC support
 
-The `experimental-pqc` Cargo feature unlocks post-quantum cryptosuites
-for DID log entries and witness proofs. These suites are **not yet part
-of the didwebvh 1.0 spec** — enable only for interop testing with other
-PQC-aware implementations.
+The `experimental-pqc` Cargo feature implements the post-quantum rules of
+the did:webvh **v1.1 draft**
+([decentralized-identity/didwebvh#324](https://github.com/decentralized-identity/didwebvh/pull/324)).
+The draft may still change; enable the feature for interop testing.
 
 ```toml
 [dependencies]
-didwebvh-rs = { version = "0.11", features = ["experimental-pqc"] }
+didwebvh-rs = { version = "0.12", features = ["experimental-pqc"] }
 ```
 
-Each key type is accepted with exactly one suite, and a log-entry proof
-pairing a key with any other suite is refused (an ML-DSA-65 key signed
-under `mldsa87-jcs-2024`, say). Witness proofs are bound the same way.
+### What v1.1 permits
 
-| Key type | Cryptosuite | Defined by |
+A DID opts in with `method: did:webvh:1.1` (`Version::V1_1`), on its first
+entry or on a later one (an upgrade; a DID never moves back to 1.0). Under
+1.1, log-entry and witness proofs may use:
+
+| Key type | Cryptosuite | Multikey |
 |---|---|---|
-| ML-DSA-44 | `mldsa44-jcs-2024` | [W3C Quantum-Resistant Cryptosuites](https://w3c.github.io/vc-di-quantum-resistant/) draft |
-| ML-DSA-65 | `mldsa65-jcs-2024` | [W3C Quantum-Resistant Cryptosuites](https://w3c.github.io/vc-di-quantum-resistant/) draft |
-| ML-DSA-87 | `mldsa87-jcs-2024` | the Affinidi TDK (`affinidi-data-integrity`); **not defined by W3C** |
-| SLH-DSA-SHA2-128s | `slhdsa128-jcs-2024` | W3C `di-quantum-safe` v0.3 |
+| Ed25519 | `eddsa-jcs-2022` | `z6Mk…` |
+| ML-DSA-44 | `mldsa44-jcs-2024` | `ukC…` |
+| ML-DSA-65 | `mldsa65-jcs-2024` | `ukS…` |
 
-`mldsa87-jcs-2024` is not a W3C suite: the W3C Quantum-Resistant
-Cryptosuites draft defines ML-DSA-44 and ML-DSA-65 suites only. It is the
-Affinidi TDK's ML-DSA-87 suite (JCS canonicalization, SHA-512, base58btc
-`proofValue`), adopted across the Affinidi ecosystem; it follows the
-draft's naming pattern, but another implementation of the draft will not
-know it.
-
-RDFC suites (`mldsa44-rdfc-2024`, `mldsa65-rdfc-2024`,
-`slhdsa128-rdfc-2024`) stay refused even with the feature: didwebvh 1.0
-mandates JCS canonicalization. A build without the feature refuses every
-post-quantum suite.
-
-Key generation, signing, and verification flow through the same
-`generate_did_key` / `DataIntegrityProof::sign` / `proof.verify(...)` API
-as the classical suites — just pass a PQC `KeyType`:
+- **A proof's suite must be the one its key's type takes**; a relabelled
+  proof is refused. RDFC suites are never accepted.
+- **`mldsa87-jcs-2024` is pending** in v1.1 (not yet defined by the W3C
+  Quantum-Resistant Cryptosuites draft): it is refused, as is SLH-DSA, which
+  v1.1 does not list.
+- **No going back.** Once an entry has a post-quantum proof, every later
+  entry must have one. Keep a post-quantum key in `updateKeys` (or a hash of
+  one in `nextKeyHashes`).
+- **Proof sets.** An entry may carry several proofs (Ed25519 and ML-DSA, say),
+  each by a different authorized key. Every proof is verified.
+- **Encodings.** An ML-DSA multikey is base64url (`u`) in `updateKeys`, as the
+  `nextKeyHashes` hash input and in witness ids. A proof's `verificationMethod`
+  is `did:key:u…#vm` (w3c-ccg/did-key-spec#78; the comment proposing it for
+  v1.1 is on #324). The base58btc form earlier releases wrote, and the
+  `did:key:u…#u…` verification method, are still accepted.
+- Under `did:webvh:1.0` only `eddsa-jcs-2022` is accepted, with or without
+  the feature. A build without the feature refuses `did:webvh:1.1`.
 
 ```rust
-use didwebvh_rs::{did_key::generate_did_key, prelude::KeyType};
+use std::sync::Arc;
+use didwebvh_rs::{
+    DIDWebVHState, Multibase, Version, did_key::generate_did_key,
+    parameters::Parameters, prelude::KeyType,
+};
 
-// Creates did:key:z6ML... with a 32-byte ML-DSA-44 private-key seed.
-let (did, key) = generate_did_key(KeyType::MlDsa44)?;
+// did:key:u… with the verification method did:key:u…#vm
+let (_did, key) = generate_did_key(KeyType::MlDsa65)?;
+let params = Parameters {
+    method: Some(Version::V1_1),
+    update_keys: Some(Arc::new(vec![Multibase::new(key.get_public_multikey()?)])),
+    ..Default::default()
+};
+let mut state = DIDWebVHState::default();
+state.create_log_entry(None, &document, &params, &key).await?;
 ```
 
 ### Try it from the examples
 
-Every example under `examples/` takes a `--key-type` flag that maps onto
-the `Suite` enum (defined in `examples/common/suite.rs`). Classical
-suites are always available; PQC variants appear only when the feature
-is on:
+Every example under `examples/` takes a `--key-type` flag. The post-quantum
+values exist only with the feature, and create a `did:webvh:1.1` DID:
 
 ```bash
-# Create a DID with an ML-DSA-44 update key
 cargo run --features experimental-pqc --example create -- --key-type ml-dsa-44
-
-# ML-DSA-65 and ML-DSA-87 work the same way
 cargo run --features experimental-pqc --example create -- --key-type ml-dsa-65
-cargo run --features experimental-pqc --example create -- --key-type ml-dsa-87
 
 # Rotate keys across two ML-DSA-44 generations
 cargo run --features experimental-pqc --example rotate_keys -- --key-type ml-dsa-44
 
-# Benchmark a 120-entry history signed with ML-DSA-44
+# Benchmark a 120-entry history signed with ML-DSA-44, with 3 witnesses
 cargo run --release --features experimental-pqc --example generate_history -- \
-    --key-type ml-dsa-44 -c 120
-
-# SLH-DSA-128s (hash-based, no JWK)
-cargo run --features experimental-pqc --example create -- --key-type slh-dsa-128
+    --key-type ml-dsa-44 -c 120 -w 3
 ```
 
-The interactive wizard (`--features cli,experimental-pqc`) adds ML-DSA
-and SLH-DSA entries to the key-type menu, clearly labelled
-*(experimental)*.
+The interactive wizard (`--features cli,experimental-pqc`) offers post-quantum
+keys for the DID document, and creates a `did:webvh:1.1` DID when it is given
+post-quantum update keys (`CreateDIDConfig::authorization_keys`).
 
-### Runtime opt-in for PQC witness proofs (independent of the feature)
+### Runtime opt-in for other witness suites
 
-The didwebvh 1.0 spec (§"The Witness Proofs File") says witness
-cryptosuite MUST be `eddsa-jcs-2022`. `WitnessVerifyOptions` widens the
-accepted set at runtime so a resolver can accept PQC-signed witness
-proofs without rebuilding the crate:
+`WitnessVerifyOptions::with_extra_allowed_suite` accepts a witness
+cryptosuite the active version does not permit — an ML-DSA witness proof on
+a `did:webvh:1.0` entry, say — without rebuilding the crate. The suite must
+still take the witness key's type.
 
 ```rust
 use didwebvh_rs::prelude::*;
@@ -672,9 +680,8 @@ let mut state = DIDWebVHState::default();
 state.validate_with(&options)?.assert_complete()?;
 ```
 
-Accepting non-spec witness suites is deliberate spec-deviation; it's an
-escape hatch for testing, not a production recommendation. Strict
-`state.validate()?` keeps the `eddsa-jcs-2022`-only default.
+Accepting a suite the spec does not permit is a deliberate deviation; it is
+an escape hatch for testing, not a production recommendation.
 
 ## Experimental did:webvh v1.1
 

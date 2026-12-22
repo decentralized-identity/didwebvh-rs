@@ -804,7 +804,7 @@ fn build_verification_methods(
     for (i, vm) in vms.into_iter().enumerate() {
         let id = vm.id.unwrap_or_else(|| format!("{webvh_did}#key-{i}"));
 
-        let public_key = vm.secret.get_public_keymultibase().map_err(map_key_err)?;
+        let public_key = vm.secret.get_public_multikey().map_err(map_key_err)?;
 
         let vm_json = json!({
             "id": &id,
@@ -1145,7 +1145,7 @@ fn prompt_verification_methods(
         let vm = json!({
             "id": vm_id.clone(),
             "type": "Multikey",
-            "publicKeyMultibase": secret.get_public_keymultibase().map_err(map_key_err)?,
+            "publicKeyMultibase": secret.get_public_multikey().map_err(map_key_err)?,
             "controller": webvh_did
         });
 

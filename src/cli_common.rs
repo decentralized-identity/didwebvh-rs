@@ -262,8 +262,8 @@ pub(crate) fn prompt_create_key(id: &str) -> Result<(Secret, KeyCapability), DID
             style("ML-DSA-44 (experimental)").color256(141),
             style("-").color256(69),
             style(
-                "Post-quantum signing (FIPS 204). Off-spec for didwebvh 1.0 \
-                 — interop testing only."
+                "Post-quantum signing (FIPS 204), mldsa44-jcs-2024. A \
+                 did:webvh 1.1 (draft) update or witness key may be one."
             )
             .color256(208)
         );
@@ -272,8 +272,8 @@ pub(crate) fn prompt_create_key(id: &str) -> Result<(Secret, KeyCapability), DID
             style("ML-DSA-65 (experimental)").color256(141),
             style("-").color256(69),
             style(
-                "Post-quantum signing (FIPS 204), mldsa65-jcs-2024. Off-spec for \
-                 didwebvh 1.0 — interop testing only."
+                "Post-quantum signing (FIPS 204), mldsa65-jcs-2024. A \
+                 did:webvh 1.1 (draft) update or witness key may be one."
             )
             .color256(208)
         );
@@ -282,8 +282,8 @@ pub(crate) fn prompt_create_key(id: &str) -> Result<(Secret, KeyCapability), DID
             style("ML-DSA-87 (experimental)").color256(141),
             style("-").color256(69),
             style(
-                "Post-quantum signing (FIPS 204), mldsa87-jcs-2024 (Affinidi TDK \
-                 suite, not W3C). Off-spec for didwebvh 1.0 — interop testing only."
+                "Post-quantum signing (FIPS 204). Not yet a did:webvh update or \
+                 witness key: 1.1 reserves mldsa87-jcs-2024 as pending."
             )
             .color256(208)
         );
@@ -292,8 +292,8 @@ pub(crate) fn prompt_create_key(id: &str) -> Result<(Secret, KeyCapability), DID
             style("SLH-DSA-SHA2-128s (experimental)").color256(141),
             style("-").color256(69),
             style(
-                "Post-quantum signing, hash-based (FIPS 205). Off-spec for \
-                 didwebvh 1.0 — interop testing only."
+                "Post-quantum signing, hash-based (FIPS 205). Not a did:webvh \
+                 update or witness key in any version."
             )
             .color256(208)
         );

@@ -50,7 +50,8 @@ impl WitnessProofCollection {
     /// for unpublished LogEntries.
     ///
     /// `options` controls spec-strictness: the default [`WitnessVerifyOptions::new`]
-    /// accepts only `eddsa-jcs-2022` witness proofs (per didwebvh 1.0 spec).
+    /// accepts only the witness cryptosuites the version of the witnessed
+    /// entry permits ([`crate::Version::suite_for_key`]).
     /// Widen the allowed set via [`WitnessVerifyOptions::with_extra_allowed_suite`].
     pub fn validate_log_entry(
         &mut self,
@@ -75,8 +76,13 @@ impl WitnessProofCollection {
         // For each witness, check if there is a proof available
         let mut valid_proofs = 0;
         for w in witness_nodes {
+            // The spec verification method, then the pre-did-key-spec#78
+            // `#{mb}` form of a post-quantum witness key.
             let did_key_vm = w.as_did_key();
-            let Some((proof_version_id, oldest_id, proof)) = self.witness_version.get(&did_key_vm)
+            let Some((proof_version_id, oldest_id, proof)) = self
+                .witness_version
+                .get(&did_key_vm)
+                .or_else(|| self.witness_version.get(&w.as_legacy_did_key()))
             else {
                 // No proof available for this witness, threshold will catch if too few proofs
                 debug!("No Witness proofs exist for witness ({})", w.id);
@@ -108,7 +114,15 @@ impl WitnessProofCollection {
                     // check it. Verify the signature here against the
                     // versionId the proof actually covers before counting
                     // it toward the threshold.
-                    enforce_witness_proof_shape(proof, options, log_entry.get_webvh_version())?;
+                    // Held to the version of the entry the proof covers.
+                    let version = options.version_of(
+                        proof_version_id,
+                        log_entry
+                            .validated_parameters
+                            .method
+                            .unwrap_or_else(|| log_entry.log_entry.get_webvh_version()),
+                    );
+                    enforce_witness_proof_shape(proof, version, options)?;
                     proof
                         .verify_with_public_key(
                             &json!({ "versionId": &**proof_version_id }),

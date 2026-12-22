@@ -12,8 +12,6 @@
 //!   `did:key:<mk>#<mk>` whose body and fragment agree;
 //! - [`canonical_multikey`] / [`key_hash`]: the canonical string and its
 //!   `nextKeyHashes` hash;
-//! - [`v1_1_suite_for_key`]: the v1.1 cryptosuite table (one suite per key
-//!   type; `mldsa87-jcs-2024` is *pending* in the draft and is refused);
 //! - [`is_post_quantum_suite`]: what counts for the post-quantum ratchet;
 //! - [`signing_key_string`]: the sorted, space-joined `versionId` input to a
 //!   v1.1 SCID.
@@ -90,7 +88,7 @@ pub(crate) fn require_canonical_proof_value(
     proof: &DataIntegrityProof,
 ) -> Result<(), DIDWebVHError> {
     let expected = match proof.cryptosuite {
-        #[cfg(feature = "experimental-v1_1")]
+        #[cfg(feature = "experimental-pqc")]
         CryptoSuite::MlDsa44Jcs2024 | CryptoSuite::MlDsa65Jcs2024 => 'u',
         CryptoSuite::EddsaJcs2022 => 'z',
         _ => return Ok(()),
@@ -192,40 +190,6 @@ pub(crate) fn key_hash(multikey: &str) -> String {
     encode_sha256_multihash(digest.as_slice()).to_base58()
 }
 
-/// The one cryptosuite a did:webvh v1.1 proof (log entry or witness) may use
-/// with a key of `key_type`, or `None` when v1.1 accepts no proof by that
-/// key type.
-///
-/// | key type  | cryptosuite        | post-quantum |
-/// |-----------|--------------------|--------------|
-/// | Ed25519   | `eddsa-jcs-2022`   | no           |
-/// | ML-DSA-44 | `mldsa44-jcs-2024` | yes          |
-/// | ML-DSA-65 | `mldsa65-jcs-2024` | yes          |
-///
-/// `mldsa87-jcs-2024` is *pending* in the draft: "resolvers MUST reject a
-/// proof that uses it" until the W3C draft defines it, so ML-DSA-87 maps to
-/// `None`, as do SLH-DSA and every RDFC suite.
-pub(crate) fn v1_1_suite_for_key(key_type: KeyType) -> Option<CryptoSuite> {
-    match key_type {
-        KeyType::Ed25519 => Some(CryptoSuite::EddsaJcs2022),
-        #[cfg(feature = "experimental-v1_1")]
-        KeyType::MlDsa44 => Some(CryptoSuite::MlDsa44Jcs2024),
-        #[cfg(feature = "experimental-v1_1")]
-        KeyType::MlDsa65 => Some(CryptoSuite::MlDsa65Jcs2024),
-        _ => None,
-    }
-}
-
-/// Is `suite` one of the v1.1 cryptosuites (any key type)?
-pub(crate) fn is_v1_1_suite(suite: CryptoSuite) -> bool {
-    match suite {
-        CryptoSuite::EddsaJcs2022 => true,
-        #[cfg(feature = "experimental-v1_1")]
-        CryptoSuite::MlDsa44Jcs2024 | CryptoSuite::MlDsa65Jcs2024 => true,
-        _ => false,
-    }
-}
-
 /// Does `suite` count as a post-quantum proof for the v1.1 rule that once an
 /// entry has one, every later entry must?
 ///
@@ -234,7 +198,7 @@ pub(crate) fn is_v1_1_suite(suite: CryptoSuite) -> bool {
 /// ratchet it already had.
 pub(crate) fn is_post_quantum_suite(suite: CryptoSuite) -> bool {
     match suite {
-        #[cfg(any(feature = "experimental-v1_1", feature = "experimental-pqc"))]
+        #[cfg(feature = "experimental-pqc")]
         CryptoSuite::MlDsa44Jcs2024
         | CryptoSuite::MlDsa65Jcs2024
         | CryptoSuite::MlDsa87Jcs2024
@@ -352,7 +316,7 @@ mod tests {
         let mk = secret.get_public_keymultibase().unwrap();
         assert_eq!(canonical_multikey(&mk).unwrap(), mk);
         assert_eq!(
-            v1_1_suite_for_key(KeyType::Ed25519),
+            crate::Version::V1_1.suite_for_key(KeyType::Ed25519),
             Some(CryptoSuite::EddsaJcs2022)
         );
     }
@@ -367,9 +331,9 @@ mod tests {
         assert_eq!(canonical_multikey(&legacy).unwrap(), canonical);
         assert_eq!(canonical_multikey(&canonical).unwrap(), canonical);
 
+        // A base58btc ML-DSA did:key does not even decode (did-key-spec#78).
         let vm = format!("did:key:{legacy}#{legacy}");
-        let key = ProofKey::from_verification_method(&vm).unwrap();
-        assert!(key.require_canonical().is_err());
+        assert!(ProofKey::from_verification_method(&vm).is_err());
         let vm = format!("did:key:{canonical}#{canonical}");
         let key = ProofKey::from_verification_method(&vm).unwrap();
         key.require_canonical().unwrap();
@@ -380,19 +344,21 @@ mod tests {
     #[test]
     fn v1_1_suite_table() {
         assert_eq!(
-            v1_1_suite_for_key(KeyType::MlDsa44),
+            crate::Version::V1_1.suite_for_key(KeyType::MlDsa44),
             Some(CryptoSuite::MlDsa44Jcs2024)
         );
         assert_eq!(
-            v1_1_suite_for_key(KeyType::MlDsa65),
+            crate::Version::V1_1.suite_for_key(KeyType::MlDsa65),
             Some(CryptoSuite::MlDsa65Jcs2024)
         );
         // Pending in the draft: refused.
-        assert_eq!(v1_1_suite_for_key(KeyType::MlDsa87), None);
-        assert_eq!(v1_1_suite_for_key(KeyType::SlhDsaSha2_128s), None);
-        assert_eq!(v1_1_suite_for_key(KeyType::P256), None);
+        assert_eq!(crate::Version::V1_1.suite_for_key(KeyType::MlDsa87), None);
+        assert_eq!(
+            crate::Version::V1_1.suite_for_key(KeyType::SlhDsaSha2_128s),
+            None
+        );
+        assert_eq!(crate::Version::V1_1.suite_for_key(KeyType::P256), None);
         assert!(is_post_quantum_suite(CryptoSuite::MlDsa65Jcs2024));
         assert!(!is_post_quantum_suite(CryptoSuite::EddsaJcs2022));
-        assert!(!is_v1_1_suite(CryptoSuite::MlDsa87Jcs2024));
     }
 }
