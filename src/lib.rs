@@ -965,41 +965,6 @@ impl DIDWebVHState {
         Ok(signers)
     }
 
-    /// Shortens the last entry's proofs (did:webvh v2.0): each one
-    /// signed by a key that an earlier entry's proof already names gets the
-    /// 46-character hash of that key (`verificationHash`) in place of its
-    /// `verificationMethod`. Returns how many proofs changed.
-    ///
-    /// This only pays off for ML-DSA keys, whose `verificationMethod` is about
-    /// 1,750 to 2,600 characters. The entry's signature, hash and versionId
-    /// stay the same.
-    pub fn shorten_last_proofs(&mut self) -> usize {
-        let [.., previous, last] = self.log_entries.as_mut_slice() else {
-            return 0;
-        };
-        if !last.get_webvh_version().is_v2_0_or_later() {
-            return 0;
-        }
-        let revealed = &previous.validated_parameters.key_history;
-        let mut proofs = last.log_entry.get_proofs().to_vec();
-        let mut changed = 0;
-        for proof in &mut proofs {
-            let Ok(multikey) = key_auth::did_key_multikey(&proof.verification_method) else {
-                continue; // already shortened
-            };
-            let hash = key_auth::key_hash(multikey);
-            if revealed.revealed(&hash) == Some(multikey) {
-                proof.verification_method = key_auth::verification_hash_marker(&hash);
-                changed += 1;
-            }
-        }
-        last.log_entry.clear_proofs();
-        for proof in proofs {
-            last.log_entry.add_proof(proof);
-        }
-        changed
-    }
-
     /// Gets a specific LogEntry based on versionId, versionTime, or versionNumber
     /// Only one parameter should be set (mutual exclusivity enforced at parse time)
     ///

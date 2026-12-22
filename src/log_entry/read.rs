@@ -8,9 +8,8 @@ use crate::{
     log_entry::{LogEntryMethods, resolve_proof_key},
     parameters::Parameters,
 };
-use affinidi_data_integrity::{DataIntegrityProof, VerifyOptions, did_vm::ResolvedKey};
+use affinidi_data_integrity::{VerifyOptions, did_vm::ResolvedKey};
 use std::{
-    borrow::Cow,
     fs::File,
     io::{self, BufRead},
     sync::Arc,
@@ -292,9 +291,7 @@ impl LogEntry {
     /// 1. `state`: a v2.0 entry may leave it out, unless it is the first
     ///    entry or the first one under v2.0. Its `id` must be one the version
     ///    permits.
-    /// 2. Each proof: a `verificationHash` is first replaced by the
-    ///    verificationMethod of the revealed key it names. Then:
-    ///    `assertionMethod`; the cryptosuite for its key type
+    /// 2. Each proof: `assertionMethod`; the cryptosuite for its key type
     ///    ([`Version::suite_for_key`]); a did:key verificationMethod in the
     ///    one form its key type takes; a valid signature; no key signing
     ///    twice.
@@ -337,8 +334,7 @@ impl LogEntry {
 
         let mut signing_keys: Vec<String> = Vec::with_capacity(proofs.len());
         let mut has_post_quantum_proof = false;
-        for stored in proofs {
-            let proof = &Self::restore_verification_method(stored, version, previous_parameters)?;
+        for proof in proofs {
             if proof.proof_purpose != "assertionMethod" {
                 return Err(DIDWebVHError::ValidationError(format!(
                     "Invalid proofPurpose '{}': must be 'assertionMethod'",
@@ -418,46 +414,6 @@ impl LogEntry {
 
         debug!("LogEntry {} successfully verified", self.get_version_id());
         Ok(parameters)
-    }
-
-    /// The proof to verify for a `stored` one: unchanged if it has a
-    /// `verificationMethod`; if it has a `verificationHash`, with that
-    /// replaced by the verificationMethod of the key it names.
-    ///
-    /// The key must be *revealed*: named by the `verificationMethod` of a
-    /// proof on an earlier entry. A key only known by its hash in
-    /// `nextKeyHashes` is not, and neither is one that first appears in
-    /// another proof of this entry. The restored proof is then checked like
-    /// any other, so `verificationHash` never authorizes a key.
-    fn restore_verification_method<'a>(
-        stored: &'a DataIntegrityProof,
-        version: Version,
-        previous: Option<&Parameters>,
-    ) -> Result<Cow<'a, DataIntegrityProof>, DIDWebVHError> {
-        let Some(hash) = key_auth::proof_verification_hash(stored) else {
-            return Ok(Cow::Borrowed(stored));
-        };
-        let Some(previous) = previous else {
-            return Err(DIDWebVHError::ValidationError(
-                "a proof on the first log entry must have a verificationMethod, not a \
-                 verificationHash"
-                    .to_string(),
-            ));
-        };
-        if !key_auth::is_key_hash(hash) {
-            return Err(DIDWebVHError::ValidationError(format!(
-                "verificationHash is not a base58btc SHA-256 multihash, as {version} requires"
-            )));
-        }
-        let Some(multikey) = previous.key_history.revealed(hash) else {
-            return Err(DIDWebVHError::ValidationError(format!(
-                "verificationHash ({hash}) names no key from the verificationMethod of an \
-                 earlier entry's proof"
-            )));
-        };
-        let mut restored = stored.clone();
-        restored.verification_method = key_auth::did_key_verification_method(multikey);
-        Ok(Cow::Owned(restored))
     }
 
     /// Are `signing_keys` (canonical multikeys) authorized to sign a v2.0

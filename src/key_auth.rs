@@ -160,28 +160,8 @@ pub(crate) fn witness_index_key(vm: &str) -> String {
     }
 }
 
-/// How a proof that has a `verificationHash` and no `verificationMethod` is
-/// held in memory: `verificationHash:<hash>` in `verification_method`. It is
-/// not a DID URL, so code that does not know it refuses the proof rather than
-/// verifying it against a wrong key. `log_entry::stored_proof` converts to and
-/// from the JSON form.
-const VERIFICATION_HASH_PREFIX: &str = "verificationHash:";
-
-/// The `verificationHash` of a proof that has one.
-pub(crate) fn proof_verification_hash(proof: &DataIntegrityProof) -> Option<&str> {
-    proof
-        .verification_method
-        .strip_prefix(VERIFICATION_HASH_PREFIX)
-}
-
-/// The in-memory `verification_method` for a proof with `verificationHash`
-/// `hash`. See [`VERIFICATION_HASH_PREFIX`].
-pub(crate) fn verification_hash_marker(hash: &str) -> String {
-    [VERIFICATION_HASH_PREFIX, hash].concat()
-}
-
 /// Is `value` a base58btc SHA-256 multihash, the one hash format did:webvh
-/// permits for `nextKeyHashes`, `verificationHash` and witness `id` values?
+/// permits for `nextKeyHashes` and witness `id` values?
 pub(crate) fn is_key_hash(value: &str) -> bool {
     // 34 bytes encode to 46 characters. Decoding is quadratic, so check the
     // length of this untrusted text first.

@@ -1,19 +1,15 @@
-//! The keys a did:webvh log has used so far, for the v1.1 / v2.0 key rules.
+//! The keys a did:webvh log has used so far, for the v2.0 key rules.
 
-use std::{collections::BTreeMap, fmt, sync::Arc};
+use std::{collections::BTreeSet, fmt, sync::Arc};
 
-/// Keys by their `nextKeyHashes`-format hash. The value is the multikey, once
-/// a proof's `verificationMethod` has named it.
-type Run = BTreeMap<Arc<str>, Option<Arc<str>>>;
+/// Keys by their `nextKeyHashes`-format hash.
+type Run = BTreeSet<Arc<str>>;
 
-/// The *used keys* of a DID up to an entry, and which of them are *revealed*.
+/// The *used keys* of a DID up to an entry.
 ///
-/// - A **used key** has signed an entry's proof or, for a DID upgraded from
-///   v1.0, was listed in a v1.0 `updateKeys`. Its hash may not be committed
-///   in a later `nextKeyHashes`.
-/// - A **revealed key** is a used key that some entry's proof named in its
-///   `verificationMethod`. A later proof may name it by hash alone
-///   (`verificationHash`).
+/// A used key has signed an entry's proof or, for a DID upgraded from v1.x,
+/// was listed in a v1.x `updateKeys`. Its hash may not be committed in a
+/// later `nextKeyHashes`.
 ///
 /// Every validated entry keeps its own history, so it is stored as shared,
 /// immutable runs that are merged as they grow: cloning is cheap, and a log
@@ -30,8 +26,7 @@ impl fmt::Debug for KeyHistory {
 }
 
 impl KeyHistory {
-    /// How many keys have been used. A key first listed in a v1.0
-    /// `updateKeys` and later revealed by a proof may be counted twice.
+    /// How many keys have been used.
     pub fn len(&self) -> usize {
         self.runs.iter().map(|r| r.len()).sum()
     }
@@ -43,28 +38,16 @@ impl KeyHistory {
 
     /// Is `hash` the hash of a used key?
     pub fn is_used(&self, hash: &str) -> bool {
-        self.runs.iter().any(|r| r.contains_key(hash))
+        self.runs.iter().any(|r| r.contains(hash))
     }
 
-    /// The multikey whose hash is `hash`, if an entry's proof has named it.
-    pub fn revealed(&self, hash: &str) -> Option<&str> {
-        self.runs
-            .iter()
-            .find_map(|r| r.get(hash).and_then(Option::as_deref))
-    }
-
-    /// This history plus `keys`, given as (hash, revealed multikey).
-    pub(crate) fn with(&self, keys: impl IntoIterator<Item = (String, Option<String>)>) -> Self {
-        let mut added = Run::new();
-        for (hash, multikey) in keys {
-            let known = match &multikey {
-                Some(_) => self.revealed(&hash).is_some(),
-                None => self.is_used(&hash) || added.contains_key(hash.as_str()),
-            };
-            if !known {
-                added.insert(hash.into(), multikey.map(Into::into));
-            }
-        }
+    /// This history plus the keys with these `hashes`.
+    pub(crate) fn with(&self, hashes: impl IntoIterator<Item = String>) -> Self {
+        let mut added: Run = hashes
+            .into_iter()
+            .filter(|hash| !self.is_used(hash))
+            .map(Into::into)
+            .collect();
         let mut next = self.clone();
         if added.is_empty() {
             return next;
@@ -73,12 +56,7 @@ impl KeyHistory {
         // log2(keys) runs to search and each key is copied log2(keys) times.
         while next.runs.last().is_some_and(|r| r.len() <= added.len()) {
             if let Some(run) = next.runs.pop() {
-                for (hash, multikey) in run.iter() {
-                    let slot = added.entry(hash.clone()).or_default();
-                    if slot.is_none() {
-                        slot.clone_from(multikey);
-                    }
-                }
+                added.extend(run.iter().cloned());
             }
         }
         next.runs.push(Arc::new(added));
@@ -95,7 +73,7 @@ mod tests {
         let mut h = KeyHistory::default();
         let mut early = KeyHistory::default();
         for i in 0..1000 {
-            h = h.with([(format!("h{i}"), Some(format!("k{i}")))]);
+            h = h.with([format!("h{i}")]);
             if i == 9 {
                 early = h.clone();
             }
@@ -103,7 +81,7 @@ mod tests {
         assert!(h.runs.len() <= 11, "{} runs", h.runs.len());
         assert_eq!(h.len(), 1000);
         for i in 0..1000 {
-            assert_eq!(h.revealed(&format!("h{i}")), Some(format!("k{i}").as_str()));
+            assert!(h.is_used(&format!("h{i}")));
         }
         // An earlier entry's history is unaffected by later ones.
         assert_eq!(early.len(), 10);
@@ -111,15 +89,10 @@ mod tests {
     }
 
     #[test]
-    fn a_used_key_is_not_revealed_until_a_proof_names_it() {
-        let h = KeyHistory::default().with([("h".to_string(), None)]);
-        assert!(h.is_used("h"));
-        assert_eq!(h.revealed("h"), None);
-        let h = h
-            .with([("other".to_string(), None)])
-            .with([("h".to_string(), Some("k".to_string()))])
-            .with([("h".to_string(), None)]);
-        assert_eq!(h.revealed("h"), Some("k"));
-        assert_eq!(h.revealed("other"), None);
+    fn a_key_used_again_is_counted_once() {
+        let h = KeyHistory::default().with(["a".to_string(), "a".to_string()]);
+        let h = h.with(["a".to_string(), "b".to_string()]);
+        assert_eq!(h.len(), 2);
+        assert!(h.is_used("a") && h.is_used("b"));
     }
 }

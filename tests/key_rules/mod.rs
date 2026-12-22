@@ -1466,12 +1466,8 @@ async fn witness_file_order_and_unknown_versions() {
     );
 }
 
-// ---------------------------------------------------------------------------
-// verificationHash
-// ---------------------------------------------------------------------------
-
-/// Replaces the verificationMethod of proof `n` with the verificationHash of
-/// the key it names, as a controller does after signing.
+/// Replaces the verificationMethod of proof `n` with the `verificationHash`
+/// that an earlier draft of didwebvh#316 had.
 fn shorten(entry: &mut Value, n: usize) {
     let proof = entry["proof"][n].as_object_mut().unwrap();
     let vm = proof.remove("verificationMethod").unwrap();
@@ -1481,176 +1477,22 @@ fn shorten(entry: &mut Value, n: usize) {
     proof.insert("verificationHash".to_string(), json!(hash));
 }
 
-/// A key revealed by an earlier entry can sign with its hash alone: entries 2
-/// and 3 are signed by the same ML-DSA key, and entry 3 only names its hash.
+/// A proof names its key in full every time, also when an earlier entry's
+/// proof has already named it.
 #[tokio::test]
-async fn verification_hash_of_a_revealed_key() {
+async fn proofs_must_have_a_verification_method() {
     let base = base();
     let ed = key(KeyType::Ed25519);
     let pq = key(KeyType::MlDsa44);
     let mut state = genesis(base, &[&ed], &[&pq]).await;
     append(&mut state, 1, base, |_| {}, &[&pq]).await.unwrap();
     append(&mut state, 2, base, |_| {}, &[&pq]).await.unwrap();
-    let full = jsonl(&state);
-
-    // The key of entry 2 was committed by entry 1 but is revealed only now.
-    let not_revealed = edit_line(&full, 1, |v| shorten(v, 0));
-    assert_err_contains(resolve(&not_revealed), "names no key");
-    // The first entry has no earlier one to reveal its key.
-    let first = edit_line(&full, 0, |v| shorten(v, 0));
-    assert_err_contains(resolve(&first), "first log entry");
-
-    let short = edit_line(&full, 2, |v| shorten(v, 0));
-    assert!(short.len() + 1500 < full.len());
-    let resolved = resolve(&short).expect("the revealed key verifies entry 3");
-    // The log is written back exactly as published.
-    assert_eq!(
-        serde_json::from_str::<Value>(short.lines().last().unwrap()).unwrap(),
-        serde_json::to_value(&resolved.log_entries()[2].log_entry).unwrap()
-    );
-
-    // The writer does the same, and only where the key was revealed.
-    assert_eq!(state.shorten_last_proofs(), 1);
-    assert_eq!(state.shorten_last_proofs(), 0);
-    assert_eq!(resolve(&jsonl(&state)).unwrap().log_entries().len(), 3);
-    assert_eq!(
-        serde_json::from_str::<Value>(jsonl(&state).lines().last().unwrap()).unwrap(),
-        serde_json::from_str::<Value>(short.lines().last().unwrap()).unwrap()
-    );
-}
-
-/// The restored proof gets every other check, and a proof names its key in
-/// exactly one way.
-#[tokio::test]
-async fn verification_hash_does_not_loosen_other_checks() {
-    let base = base();
-    let (k1, k2, k3) = (
-        key(KeyType::Ed25519),
-        key(KeyType::Ed25519),
-        key(KeyType::Ed25519),
-    );
-    let mut state = genesis(base, &[&k1], &[&k2, &k3]).await;
-    append(&mut state, 1, base, |_| {}, &[&k2]).await.unwrap();
-    append(&mut state, 2, base, |_| {}, &[&k2]).await.unwrap();
     let log = jsonl(&state);
-    let last = |f: &dyn Fn(&mut Value)| edit_line(&log, 2, f);
-    let k2_vm = json!(k2.id);
-
-    resolve(&last(&|v| shorten(v, 0))).expect("control");
-    let both = last(&|v| {
-        shorten(v, 0);
-        v["proof"][0]["verificationMethod"] = k2_vm.clone();
-    });
-    assert_err_contains(resolve(&both), "must not have both");
-    let neither = last(&|v| {
-        v["proof"][0]
-            .as_object_mut()
-            .unwrap()
-            .remove("verificationMethod");
-    });
-    assert_err_contains(resolve(&neither), "must have a verificationMethod");
-    // The in-memory marker is not accepted as input.
-    let marker = last(&|v| {
-        v["proof"][0]["verificationMethod"] = json!(format!("verificationHash:{}", hash(&k2)));
-    });
-    assert_err_contains(resolve(&marker), "did:key DID URL");
-    let malformed = last(&|v| {
-        shorten(v, 0);
-        v["proof"][0]["verificationHash"] = json!(format!("z{}", hash(&k2)));
-    });
-    assert_err_contains(resolve(&malformed), "SHA-256 multihash");
-
-    // A key that is committed but was never used, and one that was used but
-    // is not authorized any more.
-    let prev = &state.log_entries()[2].log_entry;
-    for (signer, needle) in [(&k3, "names no key"), (&k1, "not authorized")] {
-        let signers = [(signer, CryptoSuite::EddsaJcs2022)];
-        let forged = forge(prev, 4, at(base, 3), json!({}), &signers).await;
-        let log = edit_line(&format!("{log}\n{}", line(&forged)), 3, |v| shorten(v, 0));
-        assert_err_contains(resolve(&log), needle);
+    resolve(&log).expect("control");
+    for n in 0..3 {
+        let short = edit_line(&log, n, |v| shorten(v, 0));
+        assert_err_contains(resolve(&short), "verificationMethod");
     }
-    // The hash of one revealed key over the signature of another.
-    let swapped = last(&|v| {
-        shorten(v, 0);
-        v["proof"][0]["verificationHash"] = json!(hash(&k1).to_string());
-    });
-    assert!(resolve(&swapped).is_err());
-}
-
-/// A key that signed a v1.0 entry is revealed too; a key only listed in a
-/// v1.0 `updateKeys` is not. v1.0 entries themselves have no
-/// `verificationHash`.
-#[tokio::test]
-async fn verification_hash_after_an_upgrade() {
-    let base = base();
-    let (k1, k2) = (key(KeyType::Ed25519), key(KeyType::Ed25519));
-    let next = key(KeyType::Ed25519);
-    let mut state = DIDWebVHState::default();
-    let params = Parameters {
-        update_keys: Some(Arc::new(vec![
-            Multibase::new(mk(&k1)),
-            Multibase::new(mk(&k2)),
-        ])),
-        ..Default::default()
-    };
-    state
-        .create_log_entry(Some(at(base, 0)), &doc(), &params, &k1)
-        .await
-        .unwrap();
-    for (signer, revealed) in [(&k1, true), (&k2, false)] {
-        append(
-            &mut state,
-            1,
-            base,
-            |p| {
-                p.method = Some(VERSION);
-                p.update_keys = None;
-                p.next_key_hashes = hashes(&[&next]);
-            },
-            &[signer],
-        )
-        .await
-        .unwrap();
-        let log = edit_line(&jsonl(&state), 1, |v| shorten(v, 0));
-        let result = resolve(&log);
-        if revealed {
-            result.expect("k1 signed the v1.0 entry");
-        } else {
-            assert_err_contains(result, "names no key");
-        }
-        state.remove_last_log_entry();
-    }
-    assert!(resolve(&edit_line(&jsonl(&state), 0, |v| shorten(v, 0))).is_err());
-}
-
-/// A witness proof may not use `verificationHash`: it is discarded.
-#[tokio::test]
-async fn witness_proof_with_a_verification_hash_does_not_count() {
-    let base = base();
-    let (k1, k2) = (key(KeyType::Ed25519), key(KeyType::Ed25519));
-    let witness = key(KeyType::Ed25519);
-    let mut params = params_committing(&[&k2]);
-    params.witness = Some(Arc::new(Witnesses::Value {
-        threshold: 1,
-        witnesses: vec![Witness::new(hash(&witness).to_string())],
-    }));
-    let mut state = DIDWebVHState::default();
-    state
-        .create_log_entry(Some(at(base, 0)), &doc(), &params, &k1)
-        .await
-        .unwrap();
-    let id = state.log_entries()[0].get_version_id();
-    let proof = DataIntegrityProof::sign(&json!({"versionId": id}), &witness, SignOptions::new())
-        .await
-        .unwrap();
-    let mut record = json!({"versionId": id, "proof": [proof]});
-    let log = jsonl(&state);
-    resolve_witnessed(&log, &json!([record])).expect("control");
-    shorten(&mut record, 0);
-    assert_err_contains(
-        resolve_witnessed(&log, &json!([record])),
-        "threshold (1) was not met",
-    );
 }
 
 /// Every `nextKeyHashes` item must be a base58btc SHA-256 multihash.

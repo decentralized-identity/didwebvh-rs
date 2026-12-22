@@ -6,14 +6,10 @@
  */
 use std::{fs::File, io::BufReader, sync::Arc};
 
-use crate::{
-    DIDWebVHError, Version, key_auth::witness_index_key, log_entry::stored_proof,
-    witness::WitnessVerifyOptions,
-};
+use crate::{DIDWebVHError, Version, key_auth::witness_index_key, witness::WitnessVerifyOptions};
 use affinidi_data_integrity::DataIntegrityProof;
 use ahash::{HashMap, HashSet};
-use serde::{Deserialize, Deserializer, Serialize, Serializer, de::Error as _, ser::Error as _};
-use serde_json::Value;
+use serde::{Deserialize, Serialize};
 use tracing::warn;
 
 // *********************************************************
@@ -32,10 +28,6 @@ pub struct WitnessProof {
     /// versionId of the DID Log Entry to which witness proofs apply.
     pub version_id: Arc<String>,
     /// Array of DataIntegrity Proofs from each Witness
-    #[serde(
-        serialize_with = "serialize_proofs",
-        deserialize_with = "deserialize_proofs"
-    )]
     pub proof: Vec<Arc<DataIntegrityProof>>,
 
     /// Internally used for partial proofs
@@ -43,35 +35,6 @@ pub struct WitnessProof {
     /// Defaults to false
     #[serde(skip)]
     pub future_entry: bool,
-}
-
-/// Like log entry proofs, witness proofs are read through `stored_proof`, so
-/// that one with a `verificationHash` (which a witness proof may not have) is
-/// kept, counted by [`WitnessProofCollection::check_proof_limit`], and never
-/// matches a witness, instead of making the whole file unreadable.
-fn deserialize_proofs<'de, D: Deserializer<'de>>(
-    deserializer: D,
-) -> Result<Vec<Arc<DataIntegrityProof>>, D::Error> {
-    Vec::<Value>::deserialize(deserializer)?
-        .into_iter()
-        .map(|p| {
-            stored_proof::from_value(p)
-                .map(Arc::new)
-                .map_err(D::Error::custom)
-        })
-        .collect()
-}
-
-fn serialize_proofs<S: Serializer>(
-    proofs: &[Arc<DataIntegrityProof>],
-    serializer: S,
-) -> Result<S::Ok, S::Error> {
-    let values = proofs
-        .iter()
-        .map(|p| stored_proof::to_value(p))
-        .collect::<Result<Vec<_>, _>>()
-        .map_err(S::Error::custom)?;
-    serializer.collect_seq(values)
 }
 
 /// Stores and manages witness proofs across all log entry versions.

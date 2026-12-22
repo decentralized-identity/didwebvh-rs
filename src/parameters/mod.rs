@@ -857,7 +857,7 @@ impl Parameters {
     /// (`entry`), the canonical multikeys of its signing keys, and whether
     /// any of its proofs uses a post-quantum cryptosuite.
     ///
-    /// - The signing keys become used and revealed keys. A used key is also
+    /// - The signing keys become used keys. A used key is also
     ///   every key in a v1.0 or v1.1 entry's `updateKeys` (v2.0 §Upgrading:
     ///   "Every key in the updateKeys of any v1.0 entry is a used key").
     /// - A v2.0 entry that sets `nextKeyHashes` may not include the hash of a
@@ -892,18 +892,13 @@ impl Parameters {
             return Ok(());
         }
         let v2_0 = method.is_v2_0_or_later();
-        let signers = signing_keys
-            .iter()
-            .map(|key| (key_auth::key_hash(key), Some(key.clone())));
+        let signers = signing_keys.iter().map(|key| key_auth::key_hash(key));
         let update_keys = entry
             .update_keys
             .iter()
             .filter(|_| !v2_0)
             .flat_map(|keys| keys.iter())
-            .map(|key| {
-                let multikey = key_auth::canonical_or_raw(key.as_str());
-                (key_auth::key_hash(&multikey), None)
-            });
+            .map(|key| key_auth::key_hash(&key_auth::canonical_or_raw(key.as_str())));
         let used = self.key_history.with(signers.chain(update_keys));
 
         if v2_0

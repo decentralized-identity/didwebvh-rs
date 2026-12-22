@@ -24,8 +24,6 @@ listed under *Changed* or *Fixed*.
     `nextKeyHashes`, which `[]` stops. Used keys cannot be re-committed;
   - witness `id`s that are the hash of the witness's multikey. A list inherited
     from v1.x keeps its `did:key` ids until it is replaced;
-  - `verificationHash`: a proof may name a key that an earlier entry's proof
-    revealed by its hash. `DIDWebVHState::shorten_last_proofs` writes it;
   - no implicit `#files` and `#whois` services;
   - strict identifier syntax and character-for-character DID comparison;
   - the `heartbeat` parameter. A missed heartbeat deactivates the DID:

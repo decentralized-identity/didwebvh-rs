@@ -704,10 +704,6 @@ changes how keys and witnesses are named
   witness's multikey instead of its `did:key`. `Witnesses::to_hashed()`
   converts a list. A list set under v1.x stays valid, with its `did:key`
   ids, until an entry replaces it.
-- **`verificationHash`.** Once a key has been named in an entry's proof,
-  later proofs may name it by its 46-character hash, which saves about 1.7 KB
-  (ML-DSA-44) or 2.6 KB (ML-DSA-65) per entry. It is always accepted when
-  resolving. `DIDWebVHState::shorten_last_proofs()` writes it.
 
 And beyond keys and witnesses:
 

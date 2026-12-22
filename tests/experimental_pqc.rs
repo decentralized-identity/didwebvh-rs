@@ -245,7 +245,7 @@ fn with_proof(entry: &str, f: impl FnOnce(&mut serde_json::Value)) -> String {
 
 /// v1.1 §"Proof Verification Methods" and failure example 9: a proof names an
 /// ML-DSA key as `did:key:u…#vm` and an Ed25519 key as `did:key:z…#z…`, and in
-/// no other way. v1.1 has no `verificationHash` either (v2.0 does).
+/// no other way.
 #[tokio::test]
 async fn verification_method_has_one_form() {
     for key_type in [KeyType::MlDsa44, KeyType::MlDsa65, KeyType::Ed25519] {
@@ -269,17 +269,6 @@ async fn verification_method_has_one_form() {
                 "refused for its form, not its signature: {err}"
             );
         }
-
-        let entry = with_proof(&genesis, |p| {
-            let p = p.as_object_mut().unwrap();
-            p.remove("verificationMethod");
-            p.insert(
-                "verificationHash".to_string(),
-                json!("QmYQ7ZUxT4NLUoPBxJG7w69Wpgs9F9EvoRzL5AF9QmW335"),
-            );
-        });
-        let err = verify_genesis(&entry).expect_err("v1.1 has no verificationHash");
-        assert!(err.to_string().contains("verificationHash"), "{err}");
     }
 }
 
