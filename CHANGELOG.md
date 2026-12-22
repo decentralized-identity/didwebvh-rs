@@ -55,6 +55,10 @@ listed under *Changed* or *Fixed*.
   `method(..)` and `heartbeat(..)`; `Witnesses::to_hashed`;
   `Version::V2_0` and `Version::is_supported()`. `create_did` signs a first
   entry from v1.1 on with every authorization key.
+- **gzip.** The resolver asks for gzip-compressed files and decompresses them.
+  The size limits apply to the decompressed bytes, so a small response cannot
+  expand past them. This adds reqwest's `gzip` feature (`async-compression`,
+  `flate2`) to builds with `network`.
 - `MetaData::updatable` and `Parameters::is_updatable()`. Resolution metadata
   includes `"updatable": false` when no key can sign another entry or the DID
   is deactivated. The field is left out while the DID can still be updated.

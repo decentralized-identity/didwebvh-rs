@@ -633,7 +633,7 @@ What changes in a v1.1 log (`"method": "did:webvh:1.1"`):
   `did_key::generate_did_key` produces the right form, and the hash for
   `nextKeyHashes` is `Secret::get_public_multikey_hash()`.
 - **`verificationHash`.** Once a key has been named in an entry's proof,
-  later proofs may name it by its 46-character hash, which saves about 1.8 KB
+  later proofs may name it by its 46-character hash, which saves about 1.7 KB
   (ML-DSA-44) or 2.6 KB (ML-DSA-65) per entry. It is always accepted when
   resolving. `DIDWebVHState::shorten_last_proofs()` writes it.
 

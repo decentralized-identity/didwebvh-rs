@@ -82,13 +82,13 @@ pub struct ResolveOptions {
     pub timeout: Option<Duration>,
     /// Download witnesses concurrently with log entries (default: false).
     pub eager_witness_download: bool,
-    /// Maximum size of `did.jsonl` in bytes (default: 20 MiB,
-    /// [`DEFAULT_MAX_LOG_BYTES`]). A larger file fails with
+    /// Maximum size of `did.jsonl` in bytes, after decompression (default:
+    /// 20 MiB, [`DEFAULT_MAX_LOG_BYTES`]). A larger file fails with
     /// [`DIDWebVHError::ResponseTooLarge`]. The did:webvh v1.1 and v2.0 drafts
     /// do not allow a lower limit.
     pub max_log_bytes: u64,
-    /// Maximum size of `did-witness.json` in bytes (default: 1 MiB,
-    /// [`DEFAULT_MAX_WITNESS_BYTES`]).
+    /// Maximum size of `did-witness.json` in bytes, after decompression
+    /// (default: 1 MiB, [`DEFAULT_MAX_WITNESS_BYTES`]).
     pub max_witness_bytes: u64,
     /// Which hosts resolution may contact (default: [`HostPolicy::PublicOnly`]).
     ///
@@ -165,6 +165,8 @@ struct FetchOptions {
 fn default_client(timeout: Duration, host_policy: HostPolicy) -> Result<Client, DIDWebVHError> {
     let mut builder = reqwest::Client::builder()
         .timeout(timeout)
+        // Ask for compressed files; `download_file` limits what they expand to.
+        .gzip(true)
         // The DID chooses the host; a redirect would let that host choose
         // another one.
         .redirect(reqwest::redirect::Policy::none())
@@ -195,6 +197,10 @@ impl DIDWebVH {
     /// 2. The body is read in chunks, and the cumulative size is checked against
     ///    `max_bytes` as data arrives. This catches cases where `Content-Length` is
     ///    absent or inaccurate (e.g. chunked transfer encoding).
+    ///
+    /// The chunks are already decompressed when the server sent the file with
+    /// `Content-Encoding: gzip`, so the limit also stops a small response that
+    /// expands to a huge one, after at most one chunk past `max_bytes`.
     async fn download_file(
         client: Client,
         url: Url,
@@ -1282,6 +1288,86 @@ mod tests {
             }
             other => panic!("Expected ResponseTooLarge, got: {other:?}"),
         }
+    }
+
+    fn gzip(text: &str) -> Vec<u8> {
+        use std::io::Write;
+        let mut encoder = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::best());
+        encoder.write_all(text.as_bytes()).unwrap();
+        encoder.finish().unwrap()
+    }
+
+    async fn mount_gzip(server: &MockServer, body: Vec<u8>) {
+        // Answers only a client that asks for gzip.
+        Mock::given(path("/.well-known/did.jsonl"))
+            .and(wiremock::matchers::header_regex(
+                "accept-encoding",
+                r"\bgzip\b",
+            ))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .insert_header("content-encoding", "gzip")
+                    .set_body_bytes(body),
+            )
+            .with_priority(1)
+            .mount(server)
+            .await;
+    }
+
+    #[tokio::test]
+    async fn resolves_a_gzipped_log() {
+        let (server, did) = setup_mock_resolve().await;
+        let url = format!("{}/.well-known/did.jsonl", server.uri());
+        let log = reqwest::get(&url).await.unwrap().text().await.unwrap();
+        mount_gzip(&server, gzip(&log)).await;
+
+        let mut webvh = DIDWebVHState::default();
+        webvh.resolve(&did, dev_options()).await.expect("resolves");
+        assert_eq!(webvh.log_entries().len(), 1);
+    }
+
+    /// A small compressed response is refused once it expands past the limit.
+    #[tokio::test]
+    async fn size_limit_applies_to_the_decompressed_log() {
+        let server = MockServer::start().await;
+        let too_large = usize::try_from(super::DEFAULT_MAX_LOG_BYTES).unwrap() + 1;
+        let bomb = gzip(&"x".repeat(too_large));
+        assert!(bomb.len() < 100 * 1024);
+        mount_gzip(&server, bomb).await;
+
+        let did = mock_did(&server, "testscidgzip");
+        let result = DIDWebVHState::default()
+            .resolve(&did, dev_options())
+            .await
+            .map(|_| ());
+        assert!(
+            matches!(
+                result,
+                Err(DIDWebVHError::ResponseTooLarge { max_bytes, .. })
+                    if max_bytes == super::DEFAULT_MAX_LOG_BYTES
+            ),
+            "{result:?}"
+        );
+    }
+
+    /// A damaged gzip body is an error, not a shorter log.
+    #[tokio::test]
+    async fn truncated_gzip_is_refused() {
+        let (server, did) = setup_mock_resolve().await;
+        let url = format!("{}/.well-known/did.jsonl", server.uri());
+        let log = reqwest::get(&url).await.unwrap().text().await.unwrap();
+        let mut body = gzip(&log);
+        body.truncate(body.len() - 20);
+        mount_gzip(&server, body).await;
+
+        let result = DIDWebVHState::default()
+            .resolve(&did, dev_options())
+            .await
+            .map(|_| ());
+        assert!(
+            matches!(result, Err(DIDWebVHError::NetworkError { .. })),
+            "{result:?}"
+        );
     }
 
     /// `did-witness.json` has its own, lower limit.
