@@ -214,6 +214,9 @@ impl From<Parameters1_0Pre> for Parameters {
             watchers,
             active_update_keys: Arc::new(Vec::new()), // This will be set during validation
             active_witness: None,                     // This will be set during validation
+            heartbeat: None,
+            key_history: crate::parameters::KeyHistory::default(),
+            post_quantum_proof_seen: false,
         }
     }
 }

@@ -2,6 +2,7 @@
  *   Highest level validation logic for a webvh entry
  *
  *   Step 1: Load LogEntries and validate each LogEntry
+ *   Step 1b: Stop at a missed did:webvh v2.0 heartbeat
  *   Step 2: Get the highest LogEntry versionId
  *   Step 3: Load the Witness proofs and generate Witness State
  *   Step 4: Validate LogEntry Witness Proofs against each other
@@ -9,8 +10,8 @@
  */
 
 use std::sync::Arc;
-use std::time::Duration;
-use tracing::{debug, error};
+use std::time::{Duration, SystemTime};
+use tracing::{debug, error, warn};
 
 use crate::{
     DIDWebVHError, DIDWebVHState,
@@ -127,6 +128,11 @@ pub struct ValidationReport {
     /// See [`TruncationReason`] for the variants (verification failure vs
     /// post-deactivation tampering).
     pub truncated: Option<TruncationReason>,
+    /// The DID's did:webvh v2.0 `heartbeat` was missed after `ok_until`, so
+    /// the DID is deactivated. This is a result, not a failure:
+    /// [`Self::assert_complete`] succeeds. Any entries published too late
+    /// were dropped without being processed.
+    pub heartbeat_missed: bool,
 }
 
 impl ValidationReport {
@@ -162,6 +168,27 @@ impl ValidationReport {
     }
 }
 
+/// How far past a heartbeat deadline the resolver's clock must be before the
+/// heartbeat counts as missed: the most the spec allows, 5 minutes.
+const HEARTBEAT_TOLERANCE: Duration = Duration::from_mins(5);
+
+/// Has `deadline` passed, with the tolerance, by the resolver's clock?
+fn heartbeat_expired(deadline: SystemTime, now: SystemTime) -> bool {
+    now.duration_since(deadline)
+        .is_ok_and(|late| late > HEARTBEAT_TOLERANCE)
+}
+
+/// What is left to answer with for a DID whose heartbeat was missed.
+#[derive(Clone, Debug)]
+pub(crate) struct Withheld {
+    /// The last entry published in time, without its DID document.
+    pub(crate) entry: LogEntryState,
+    /// When the DID was deactivated.
+    pub(crate) deadline: SystemTime,
+    /// versionId and number of the entries published too late.
+    pub(crate) late_entries: Vec<(String, u32)>,
+}
+
 impl DIDWebVHState {
     /// Validates all LogEntries and their witness proofs.
     ///
@@ -187,8 +214,20 @@ impl DIDWebVHState {
         &mut self,
         options: &WitnessVerifyOptions,
     ) -> Result<ValidationReport, DIDWebVHError> {
+        // A missed heartbeat found by an earlier call stands while the loaded
+        // log is the same one: the entries that showed it were dropped then.
+        if !self.validated {
+            self.withheld = None;
+        }
+        self.deactivated = false;
+
         // Validate each LogEntry
         let original_len = self.log_entries.len();
+        let now = affinidi_time::now();
+        // How many entries, from the first, are valid.
+        let mut valid = 0;
+        // The heartbeat deadline that was missed, if one was.
+        let mut missed: Option<SystemTime> = None;
         let mut previous_entry: Option<&LogEntryState> = None;
         let mut truncated: Option<TruncationReason> = None;
         // Records where deactivation happened so post-deactivation drops
@@ -196,6 +235,18 @@ impl DIDWebVHState {
         let mut deactivation_info: Option<(usize, String)> = None;
 
         for (idx, entry) in self.log_entries.iter_mut().enumerate() {
+            // did:webvh v2.0 heartbeat: an entry stamped at or after the
+            // previous entry's deadline is too late, so the DID was already
+            // deactivated. It is not processed, whatever it contains.
+            let time = entry.get_version_time();
+            if let Some(deadline) = previous_entry.and_then(LogEntryState::heartbeat_deadline)
+                && time >= deadline
+                && (time <= now || heartbeat_expired(deadline, now))
+            {
+                missed = Some(deadline);
+                break;
+            }
+
             match entry.verify_log_entry(previous_entry) {
                 Ok(()) => (),
                 Err(e) => {
@@ -229,11 +280,20 @@ impl DIDWebVHState {
 
             // Set the next previous records
             previous_entry = Some(entry);
+            valid = idx + 1;
 
             if self.deactivated {
                 // If we have a deactivated entry, we stop processing further entries
                 break;
             }
+        }
+
+        // No successor in time, and the time is up.
+        if missed.is_none()
+            && let Some(deadline) = previous_entry.and_then(LogEntryState::heartbeat_deadline)
+            && heartbeat_expired(deadline, now)
+        {
+            missed = Some(deadline);
         }
 
         // Post-deactivation entries: entries loaded past the deactivation
@@ -256,44 +316,60 @@ impl DIDWebVHState {
             }
         }
 
-        // Cleanup any LogEntries that are after deactivated or invalid after last ok LogEntry
-        self.log_entries
-            .retain(|entry| entry.validation_status == LogEntryValidationStatus::LogEntryOnly);
+        // Drop the LogEntries after the last valid one, or after deactivation
+        let late = self.log_entries.split_off(valid);
         if self.log_entries.is_empty() {
             return Err(DIDWebVHError::ValidationError(
                 "No validated LogEntries exist".to_string(),
             ));
         }
 
+        if let Some(deadline) = missed {
+            let last = self.log_entries.last();
+            warn!(
+                "The DID's heartbeat was missed after {:?}: it is deactivated",
+                last.map(LogEntryState::get_version_id)
+            );
+            self.withheld = last.map(|last| Withheld {
+                entry: LogEntryState {
+                    log_entry: last.log_entry.withhold(),
+                    ..last.clone()
+                },
+                deadline,
+                late_entries: late
+                    .iter()
+                    .map(|e| (e.get_version_id().to_string(), e.version_number))
+                    .collect(),
+            });
+        }
+        let heartbeat_missed = self.withheld.is_some();
+        self.deactivated |= heartbeat_missed;
+
         // Step 1: COMPLETED. LogEntries are verified and only contains good Entries
 
         // Step 2: Get the highest validated version number
-        let highest_version_number = self
-            .log_entries
-            .last()
-            .expect("guarded by empty check above")
-            .get_version_number();
+        let last = self.log_entries.last().ok_or_else(|| {
+            DIDWebVHError::ValidationError("No validated LogEntries exist".to_string())
+        })?;
+        let highest_version_number = last.get_version_number();
+        let current_version = last.get_webvh_version();
         debug!("Latest LogEntry ID = ({})", highest_version_number);
 
-        // Step 3: Recalculate witness proofs based on the highest LogEntry version
-        self.witness_proofs
-            .generate_proof_state(highest_version_number)?;
-
-        // Bind witness proofs to *this* log: a witness signs `{"versionId": X}`,
-        // and that signature is only meaningful here if X is the versionId of an
-        // entry in this log. The witness-proofs file is fetched from the
-        // (potentially compromised) DID host, so without this check an attacker
-        // can replay a genuine proof that W issued for a *different* DID's entry
-        // "N-otherhash" — the later-proof branch in validate_log_entry would
-        // verify the signature against the claimed versionId and count it.
-        let valid_version_ids: std::collections::HashSet<&str> = self
-            .log_entries
-            .iter()
-            .map(|e| e.get_version_id())
-            .collect();
-        self.witness_proofs
-            .witness_version
-            .retain(|_, (version_id, _, _)| valid_version_ids.contains(version_id.as_str()));
+        // did:webvh v2.0 caps the witness proofs per entry, for every entry of
+        // a DID now on v2.0, and before any witness signature is verified.
+        if current_version.as_f32() >= 2.0 {
+            let limits = self
+                .log_entries
+                .iter()
+                .map(|e| {
+                    let params = &e.validated_parameters;
+                    let governing = params.active_witness.as_ref().or(params.witness.as_ref());
+                    let count = governing.and_then(|w| w.witnesses()).map_or(0, <[_]>::len);
+                    (e.get_version_id(), count)
+                })
+                .collect();
+            self.witness_proofs.check_proof_limit(&limits)?;
+        }
 
         // Each entry's active version, so every witness proof is held to the
         // cryptosuites of the entry it covers.
@@ -313,6 +389,15 @@ impl DIDWebVHState {
         );
         let options = &options;
 
+        // Step 3: Find each witness's latest proof for *this* log. A witness
+        // signs `{"versionId": X}`, and that signature is only meaningful here
+        // if X is the versionId of an entry in this log. The witness-proofs
+        // file is fetched from the (potentially compromised) DID host, so an
+        // attacker could otherwise replay a genuine proof that W issued for a
+        // *different* DID's entry "N-otherhash".
+        self.witness_proofs
+            .index_for_log(&options.entry_versions, options)?;
+
         // Step 4: Validate the witness proofs
         for log_entry in self.log_entries.iter_mut() {
             debug!("Witness Proof Validating: {}", log_entry.get_version_id());
@@ -320,13 +405,15 @@ impl DIDWebVHState {
                 .validate_log_entry(log_entry, highest_version_number, options)?;
             log_entry.validation_status = LogEntryValidationStatus::Ok;
         }
+        if let Some(withheld) = &mut self.withheld {
+            withheld.entry.validation_status = LogEntryValidationStatus::Ok;
+        }
 
         // Set to validated and timestamp
         self.validated = true;
-        let last_log_entry = self
-            .log_entries
-            .last()
-            .expect("guarded by empty check above");
+        let last_log_entry = self.log_entries.last().ok_or_else(|| {
+            DIDWebVHError::ValidationError("No validated LogEntries exist".to_string())
+        })?;
         self.scid = if let Some(scid) = &last_log_entry.validated_parameters.scid {
             scid.to_string()
         } else {
@@ -341,12 +428,19 @@ impl DIDWebVHState {
             3600_u32
         };
 
-        self.expires = crate::Expiry(affinidi_time::now() + Duration::from_secs(u64::from(ttl)));
+        // "A resolver MUST NOT serve a cached resolution result [...] after the
+        // heartbeat deadline, whatever the ttl."
+        let mut expires = affinidi_time::now() + Duration::from_secs(u64::from(ttl));
+        if !heartbeat_missed && let Some(deadline) = last_log_entry.heartbeat_deadline() {
+            expires = expires.min(deadline);
+        }
+        self.expires = crate::Expiry(expires);
 
         let ok_until = last_log_entry.get_version_id().to_string();
         Ok(ValidationReport {
             ok_until,
             truncated,
+            heartbeat_missed,
         })
     }
 }

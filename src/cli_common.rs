@@ -7,7 +7,7 @@
  */
 
 use crate::{
-    DIDWebVHError, KeyType, Multibase, Secret,
+    DIDWebVHError, KeyType, Multibase, Secret, Version,
     did_key::generate_did_key,
     witness::{Witness, Witnesses},
 };
@@ -55,10 +55,63 @@ pub(crate) fn prompt_edit_document(current: &Value) -> Result<Value, DIDWebVHErr
 
 // ─────────────────────── Key generation ───────────────────────
 
+/// Generates a key that signs log entries or witness proofs, returning
+/// `(did:key, secret)`.
+///
+/// did:webvh v1.0: Ed25519. did:webvh v1.1 and later: the user picks
+/// Ed25519, ML-DSA-44 or ML-DSA-65.
+pub(crate) fn generate_signing_key(
+    version: Version,
+    role: &str,
+) -> Result<(String, Secret), DIDWebVHError> {
+    let key_type = if version.is_v1_1_or_later() {
+        prompt_v1_1_key_type(role)?
+    } else {
+        KeyType::Ed25519
+    };
+    generate_did_key(key_type)
+        .map_err(|e| DIDWebVHError::DIDError(format!("Key generation failed: {e}")))
+}
+
+/// The key types did:webvh v1.1 and v2.0 allow for signing.
+#[cfg(feature = "experimental-pqc")]
+fn prompt_v1_1_key_type(role: &str) -> Result<KeyType, DIDWebVHError> {
+    let options = [
+        (KeyType::Ed25519, "Ed25519 (classical, small)"),
+        (KeyType::MlDsa44, "ML-DSA-44 (post-quantum, NIST level 2)"),
+        (KeyType::MlDsa65, "ML-DSA-65 (post-quantum, NIST level 3)"),
+    ];
+    let selection = Select::with_theme(&ColorfulTheme::default())
+        .with_prompt(format!("Key type for the {role}"))
+        .items(options.iter().map(|(_, label)| *label).collect::<Vec<_>>())
+        .default(0)
+        .interact()
+        .map_err(map_io)?;
+    Ok(options[selection].0)
+}
+
+#[cfg(not(feature = "experimental-pqc"))]
+fn prompt_v1_1_key_type(_role: &str) -> Result<KeyType, DIDWebVHError> {
+    Err(DIDWebVHError::DIDError(
+        "this did:webvh version needs its experimental feature".to_string(),
+    ))
+}
+
+/// The multikey a log entry names a key by: base64url for ML-DSA, base58btc
+/// otherwise.
+pub(crate) fn public_multikey(key: &Secret) -> Result<String, DIDWebVHError> {
+    key.get_public_multikey().map_err(map_key_err)
+}
+
+/// The `nextKeyHashes` value for `key`: the hash of [`public_multikey`].
+pub(crate) fn public_multikey_hash(key: &Secret) -> Result<String, DIDWebVHError> {
+    key.get_public_multikey_hash().map_err(map_key_err)
+}
+
 /// Prompt the user to generate or import one or more authorization keys.
 ///
 /// Loops until at least one key is added and the user declines to add more.
-pub(crate) fn prompt_keys() -> Result<Vec<Secret>, DIDWebVHError> {
+pub(crate) fn prompt_keys(version: Version) -> Result<Vec<Secret>, DIDWebVHError> {
     let mut keys: Vec<Secret> = Vec::new();
     let theme = ColorfulTheme::default();
 
@@ -66,10 +119,7 @@ pub(crate) fn prompt_keys() -> Result<Vec<Secret>, DIDWebVHError> {
         if !keys.is_empty() {
             println!("{}", style("Authorization keys so far:").color256(69));
             for k in &keys {
-                println!(
-                    "\t{}",
-                    style(k.get_public_keymultibase().map_err(map_key_err)?).color256(141)
-                );
+                println!("\t{}", style(public_multikey(k)?).color256(141));
             }
             if !Confirm::with_theme(&theme)
                 .with_prompt("Add another authorization key?")
@@ -108,11 +158,16 @@ pub(crate) fn prompt_keys() -> Result<Vec<Secret>, DIDWebVHError> {
                 .interact()
                 .map_err(map_io)?
             {
-                keys.push(Secret::from_multibase(&private, None).map_err(map_key_err)?);
+                let mut key = Secret::from_multibase(&private, None).map_err(map_key_err)?;
+                if version.is_v1_1_or_later() {
+                    // From v1.1, a proof names the key by its canonical multikey.
+                    let mk = public_multikey(&key)?;
+                    key.id = crate::did_key::did_key_verification_method(&mk);
+                }
+                keys.push(key);
             }
         } else {
-            let (did, key) = generate_did_key(KeyType::Ed25519)
-                .map_err(|e| DIDWebVHError::DIDError(format!("Key generation failed: {e}")))?;
+            let (did, key) = generate_signing_key(version, "authorization key")?;
             println!(
                 "{} {}",
                 style("Generated DID:").color256(69),
@@ -121,7 +176,7 @@ pub(crate) fn prompt_keys() -> Result<Vec<Secret>, DIDWebVHError> {
             println!(
                 "{} {} {} {}",
                 style("publicKeyMultibase:").color256(69),
-                style(key.get_public_keymultibase().map_err(map_key_err)?).color256(34),
+                style(public_multikey(&key)?).color256(34),
                 style("privateKeyMultibase:").color256(69),
                 style(key.get_private_keymultibase().map_err(map_key_err)?).color256(214)
             );
@@ -194,7 +249,7 @@ pub(crate) fn prompt_create_key(id: &str) -> Result<(Secret, KeyCapability), DID
             style("-").color256(69),
             style(
                 "Post-quantum signing (FIPS 204), mldsa44-jcs-2024. A \
-                 did:webvh 1.1 (draft) update or witness key may be one."
+                 did:webvh 1.1 or 2.0 (draft) update or witness key may be one."
             )
             .color256(208)
         );
@@ -204,7 +259,7 @@ pub(crate) fn prompt_create_key(id: &str) -> Result<(Secret, KeyCapability), DID
             style("-").color256(69),
             style(
                 "Post-quantum signing (FIPS 204), mldsa65-jcs-2024. A \
-                 did:webvh 1.1 (draft) update or witness key may be one."
+                 did:webvh 1.1 or 2.0 (draft) update or witness key may be one."
             )
             .color256(208)
         );
@@ -214,7 +269,7 @@ pub(crate) fn prompt_create_key(id: &str) -> Result<(Secret, KeyCapability), DID
             style("-").color256(69),
             style(
                 "Post-quantum signing (FIPS 204). Not yet a did:webvh update or \
-                 witness key: 1.1 reserves mldsa87-jcs-2024 as pending."
+                 witness key: 1.1 and 2.0 reserve mldsa87-jcs-2024 as pending."
             )
             .color256(208)
         );
@@ -303,7 +358,11 @@ pub(crate) fn prompt_create_key(id: &str) -> Result<(Secret, KeyCapability), DID
 /// Prompt the user to set up witness nodes from scratch.
 ///
 /// Returns the witness configuration and a map of witness DID -> Secret.
-pub(crate) fn prompt_witnesses() -> Result<(Witnesses, HashMap<String, Secret>), DIDWebVHError> {
+/// Under did:webvh v2.0 the configuration names each witness by the hash of its
+/// key.
+pub(crate) fn prompt_witnesses(
+    version: Version,
+) -> Result<(Witnesses, HashMap<String, Secret>), DIDWebVHError> {
     let theme = ColorfulTheme::default();
 
     println!(
@@ -349,12 +408,17 @@ pub(crate) fn prompt_witnesses() -> Result<(Witnesses, HashMap<String, Secret>),
         .interact()
         .map_err(map_io)?;
 
-    let (witnesses, secrets) = prompt_generate_witness_nodes(threshold)?;
+    let (witnesses, secrets) = prompt_generate_witness_nodes(threshold, version)?;
 
+    let witnesses = Witnesses::Value {
+        threshold,
+        witnesses,
+    };
     Ok((
-        Witnesses::Value {
-            threshold,
-            witnesses,
+        if version.is_v2_0_or_later() {
+            witnesses.to_hashed()
+        } else {
+            witnesses
         },
         secrets,
     ))
@@ -365,6 +429,7 @@ pub(crate) fn prompt_witnesses() -> Result<(Witnesses, HashMap<String, Secret>),
 /// Used by both fresh witness setup and witness node modification.
 pub(crate) fn prompt_generate_witness_nodes(
     threshold: u32,
+    version: Version,
 ) -> Result<(Vec<Witness>, HashMap<String, Secret>), DIDWebVHError> {
     let theme = ColorfulTheme::default();
     let mut witness_nodes = Vec::new();
@@ -377,8 +442,7 @@ pub(crate) fn prompt_generate_witness_nodes(
         .map_err(map_io)?
     {
         for i in 0..=threshold {
-            let (did, key) = generate_did_key(KeyType::Ed25519)
-                .map_err(|e| DIDWebVHError::DIDError(format!("Key generation failed: {e}")))?;
+            let (did, key) = generate_signing_key(version, &format!("witness #{i:02}"))?;
             println!(
                 "{} {}",
                 style(format!("Witness #{i:02}:")).color256(69),
@@ -387,7 +451,7 @@ pub(crate) fn prompt_generate_witness_nodes(
             println!(
                 "\t{} {} {} {}",
                 style("publicKeyMultibase:").color256(69),
-                style(key.get_public_keymultibase().map_err(map_key_err)?).color256(34),
+                style(public_multikey(&key)?).color256(34),
                 style("privateKeyMultibase:").color256(69),
                 style(key.get_private_keymultibase().map_err(map_key_err)?).color256(214)
             );
@@ -434,7 +498,11 @@ pub(crate) fn prompt_generate_witness_nodes(
 /// Prompt the user to generate pre-rotated authorization key hashes.
 ///
 /// Returns the hashes (for parameters) and the secrets (for storage).
-pub(crate) fn prompt_next_key_hashes() -> Result<(Vec<Multibase>, Vec<Secret>), DIDWebVHError> {
+/// From did:webvh v1.1 the list authorizes every later entry (there is no
+/// `updateKeys`), so at least one key is required.
+pub(crate) fn prompt_next_key_hashes(
+    version: Version,
+) -> Result<(Vec<Multibase>, Vec<Secret>), DIDWebVHError> {
     println!(
         "{}",
         style(
@@ -452,33 +520,43 @@ pub(crate) fn prompt_next_key_hashes() -> Result<(Vec<Multibase>, Vec<Secret>), 
             .color256(69)
     );
 
+    if version.is_v2_0_or_later() {
+        println!(
+            "{}",
+            style(
+                "These keys are the only ones that can sign the next \
+                 update. Generate at least one, and keep its private key safe."
+            )
+            .color256(214)
+        );
+    }
+
     let mut hashes: Vec<Multibase> = Vec::new();
     let mut secrets: Vec<Secret> = Vec::new();
 
     loop {
-        if Confirm::with_theme(&ColorfulTheme::default())
-            .with_prompt(format!(
-                "Generate a pre-rotated key? ({} created so far)",
-                hashes.len()
-            ))
-            .default(true)
-            .interact()
-            .map_err(map_io)?
+        if (version.is_v2_0_or_later() && hashes.is_empty())
+            || Confirm::with_theme(&ColorfulTheme::default())
+                .with_prompt(format!(
+                    "Generate a pre-rotated key? ({} created so far)",
+                    hashes.len()
+                ))
+                .default(true)
+                .interact()
+                .map_err(map_io)?
         {
-            let (_, key) = generate_did_key(KeyType::Ed25519)
-                .map_err(|e| DIDWebVHError::DIDError(format!("Key generation failed: {e}")))?;
+            let (_, key) = generate_signing_key(version, "next key")?;
+            let hash = public_multikey_hash(&key)?;
             println!(
                 "{} {} {} {}\n\t{} {}",
                 style("publicKeyMultibase:").color256(69),
-                style(key.get_public_keymultibase().map_err(map_key_err)?).color256(34),
+                style(public_multikey(&key)?).color256(34),
                 style("privateKeyMultibase:").color256(69),
                 style(key.get_private_keymultibase().map_err(map_key_err)?).color256(214),
                 style("key hash (published):").color256(69),
-                style(key.get_public_keymultibase_hash().map_err(map_key_err)?).color256(214)
+                style(&hash).color256(214)
             );
-            hashes.push(Multibase::new(
-                key.get_public_keymultibase_hash().map_err(map_key_err)?,
-            ));
+            hashes.push(Multibase::new(hash));
             secrets.push(key);
         } else {
             break;
@@ -486,6 +564,37 @@ pub(crate) fn prompt_next_key_hashes() -> Result<(Vec<Multibase>, Vec<Secret>), 
     }
 
     Ok((hashes, secrets))
+}
+
+// ─────────────────────── Heartbeat ───────────────────────
+
+/// Ask for a did:webvh v2.0 `heartbeat`. Off by default: it can never be
+/// changed or removed, and missing it once ends the DID.
+pub(crate) fn prompt_heartbeat() -> Result<Option<String>, DIDWebVHError> {
+    let theme = ColorfulTheme::default();
+    println!(
+        "{}",
+        style(
+            "A heartbeat is the longest time that may pass before you publish the next \
+             log entry. If you miss it once, the DID is deactivated for good. It can \
+             never be changed or removed."
+        )
+        .color256(69)
+    );
+    if !Confirm::with_theme(&theme)
+        .with_prompt("Set a heartbeat?")
+        .default(false)
+        .interact()
+        .map_err(map_io)?
+    {
+        return Ok(None);
+    }
+    let heartbeat: String = Input::with_theme(&theme)
+        .with_prompt("Heartbeat (ISO 8601 duration, e.g. P30D or P1Y)")
+        .validate_with(|input: &String| crate::heartbeat::Heartbeat::parse(input).map(|_| ()))
+        .interact()
+        .map_err(map_io)?;
+    Ok(Some(heartbeat))
 }
 
 // ─────────────────────── Watchers ───────────────────────

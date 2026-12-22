@@ -2,6 +2,97 @@
 
 ## Unreleased
 
+### Release 0.12.0 — experimental did:webvh v2.0, and v1.1 updated (breaking)
+
+Both versions are unmerged drafts, off by default. v1.0 is unaffected unless
+listed under *Changed* or *Fixed*.
+
+#### Added
+
+- **`experimental-v2_0` feature: the draft did:webvh v2.0** — the v2.0-alpha
+  text plus didwebvh PRs
+  [#316](https://github.com/decentralized-identity/didwebvh/pull/316),
+  [#318](https://github.com/decentralized-identity/didwebvh/pull/318),
+  [#319](https://github.com/decentralized-identity/didwebvh/pull/319),
+  [#320](https://github.com/decentralized-identity/didwebvh/pull/320),
+  [#321](https://github.com/decentralized-identity/didwebvh/pull/321) and
+  [#329](https://github.com/decentralized-identity/didwebvh/pull/329).
+  Without it a `did:webvh:2.0` log is refused. It has v1.1's cryptosuites and
+  post-quantum rule, and:
+  - no `updateKeys`. The first entry's signers are bound into the SCID through
+    the signing key string. Later signers are authorized by hash in
+    `nextKeyHashes`, which `[]` stops. Used keys cannot be re-committed;
+  - witness `id`s that are the hash of the witness's multikey. A list inherited
+    from v1.x keeps its `did:key` ids until it is replaced;
+  - no implicit `#files` and `#whois` services;
+  - strict identifier syntax and character-for-character DID comparison;
+  - the `heartbeat` parameter. A missed heartbeat deactivates the DID:
+    resolution returns a withheld entry (`LogEntry::is_withheld`) without a
+    document, not an error;
+  - optional `state`, left out when the document does not change
+    (`LogEntry::published_state`);
+  - IP address DIDs, subject to `HostPolicy`;
+  - at most as many witness proofs per entry as it has witnesses.
+- Upgrading a DID to v2.0 from v1.0 or v1.1, keeping its SCID.
+- **v1.1 proof sets.** A v1.1 entry can be created with several signers
+  (resolving them already worked), and its `proof` may be read as a single
+  object as well as an array.
+- `DIDWebVHState::create_log_entry_with_signers`, `deactivate_with_signers`,
+  `rotate_next_key_hashes`, `upgrade_to` and `heartbeat_missed`;
+  `UpdateDIDConfig` `additional_signing_key(..)`, `method(..)` and
+  `heartbeat(..)`; `Witnesses::to_hashed`;
+  `Version::V2_0` and `Version::is_supported()`. `create_did` signs a v2.0
+  first entry with every authorization key.
+- **gzip.** The resolver asks for gzip-compressed files and decompresses them.
+  The size limits apply to the decompressed bytes, so a small response cannot
+  expand past them. This adds reqwest's `gzip` feature (`async-compression`,
+  `flate2`) to builds with `network`.
+- `MetaData::updatable` and `Parameters::is_updatable()`. Resolution metadata
+  includes `"updatable": false` when no key can sign another entry or the DID
+  is deactivated. The field is left out while the DID can still be updated.
+- CLI: a version choice when creating, *Upgrade* operations, ML-DSA-44/65 key
+  choices, multi-key signing and a heartbeat prompt.
+
+#### Changed (breaking)
+
+- **did:webvh v1.1 follows the current text of
+  [didwebvh#324](https://github.com/decentralized-identity/didwebvh/pull/324)**,
+  still under `experimental-pqc`. v1.1 logs that 0.11.x wrote with its own
+  key helpers keep resolving, except where the draft became stricter:
+  - an ML-DSA verification method must be `did:key:u…#vm`. The older
+    `did:key:u…#u…` form is refused;
+  - an ML-DSA key in `updateKeys`, or hashed in `nextKeyHashes`, must be a
+    base64url (`u`) multikey. The base58btc (`z`) form is refused;
+  - an ML-DSA `proofValue` must be base64url;
+  - witnesses added to a DID that had none must approve the entry that adds
+    them.
+- **Response size limits.** `ResolveOptions::max_response_bytes` is replaced by
+  `max_log_bytes` (default 20 MiB) and `max_witness_bytes` (default 1 MiB),
+  the sizes the drafts require resolvers to accept. The limit was 200 KB for
+  each file. The new defaults apply to v1.0 DIDs too: set lower limits if you
+  resolve untrusted DIDs with little memory. `DEFAULT_MAX_RESPONSE_BYTES` is
+  replaced by `DEFAULT_MAX_LOG_BYTES` and `DEFAULT_MAX_WITNESS_BYTES`.
+- `Parameters` has new public fields: `heartbeat`, `key_history` and
+  `post_quantum_proof_seen`. `MetaData` has `updatable` and `heartbeat`, and
+  `ValidationReport` has `heartbeat_missed`.
+- `LogEntry` has the variants `Spec1_1` and `Spec2_0`, and
+  `cli_update::UpdateOperation` has `Upgrade(Version)`.
+- `create_log_entry` takes the version from `parameters.method`, or from
+  the previous entry when that is unset. It no longer resets it to v1.0.
+- `load_state` no longer trusts the validation results in the file. Call
+  `validate()` on the loaded state.
+
+#### Fixed
+
+- **`updateKeys: []` did not stop updates (v1.0).** The previous keys stayed
+  active, so the "stopped" DID could still be updated, or upgraded, by its old
+  key. An emptied `updateKeys` now authorizes no later entry.
+- Validating an already validated state again failed with "No validated
+  LogEntries exist".
+- The order of the records in `did-witness.json` could decide whether a later
+  proof covered earlier entries. The latest version now always counts.
+- `did-witness.json` is read from disk through a buffer.
+
 ### Release 0.11.1 — drop the serde_with dependency
 
 #### Changed

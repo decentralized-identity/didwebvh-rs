@@ -4,11 +4,11 @@
  *   When saving or serializing the Witness Proofs, you should run `optimise_records` first
  *   THis will ensure that previous witness proof records have been removed
  */
-use std::{fs::File, sync::Arc};
+use std::{fs::File, io::BufReader, sync::Arc};
 
-use crate::DIDWebVHError;
+use crate::{DIDWebVHError, Version, key_auth::witness_index_key, witness::WitnessVerifyOptions};
 use affinidi_data_integrity::DataIntegrityProof;
-use ahash::HashMap;
+use ahash::{HashMap, HashSet};
 use serde::{Deserialize, Serialize};
 use tracing::warn;
 
@@ -44,10 +44,17 @@ pub struct WitnessProofCollection {
     /// Raw Witness Proofs
     pub(crate) proofs: WitnessProofShadow,
 
-    /// Mapping of Proofs by witness. Points to the highest versionId
+    /// Mapping of Proofs by witness (the hash of its key). Points to the
+    /// highest versionId
     /// Value = versionId, integer prefix of versionId, Data Integrity Proof
     #[serde(skip)]
     pub(crate) witness_version: HashMap<String, (Arc<String>, u32, Arc<DataIntegrityProof>)>,
+
+    /// Which of the proofs in `witness_version` have had their signature
+    /// verified, so that a proof covering many earlier entries is verified
+    /// once rather than for each of them.
+    #[serde(skip)]
+    pub(crate) verified: HashSet<String>,
 }
 
 impl From<WitnessProofCollection> for WitnessProofShadow {
@@ -94,15 +101,18 @@ impl WitnessProofCollection {
 
         if !future_entry {
             // Check if proof has an earlier version, remove it if so
-            if let Some((p_version, p_id, p)) =
-                self.witness_version.get_mut(&proof.verification_method)
+            if let Some((p_version, p_id, p)) = self
+                .witness_version
+                .get_mut(&witness_index_key(&proof.verification_method))
             {
                 if &id > p_id {
                     // Remove the earlier proof
                     for e in self.proofs.0.iter_mut() {
                         if e.version_id == *p_version {
-                            e.proof
-                                .retain(|i| i.verification_method != p.verification_method);
+                            e.proof.retain(|i| {
+                                witness_index_key(&i.verification_method)
+                                    != witness_index_key(&p.verification_method)
+                            });
                         }
                     }
                 }
@@ -134,11 +144,92 @@ impl WitnessProofCollection {
         };
 
         // Update the pointer to latest witness version proof
-        self.witness_version.insert(
-            proof.verification_method.clone(),
-            (version_id, id, rc_proof),
-        );
+        self.index_proof(&version_id, id, &rc_proof);
 
+        Ok(())
+    }
+
+    /// Points the proof's witness at `proof`, unless a proof for a later
+    /// version is already there: the file may list versions in any order.
+    fn index_proof(&mut self, version_id: &Arc<String>, id: u32, proof: &Arc<DataIntegrityProof>) {
+        let key = witness_index_key(&proof.verification_method);
+        if self
+            .witness_version
+            .get(&key)
+            .is_some_and(|(_, indexed, _)| *indexed > id)
+        {
+            return;
+        }
+        self.verified.remove(&key);
+        self.witness_version
+            .insert(key, (version_id.clone(), id, proof.clone()));
+    }
+
+    /// Rebuilds the index of each witness's latest proof for a log whose
+    /// entries are `versions` (versionId to active did:webvh version).
+    ///
+    /// Proofs for a versionId that is not in the log are left out: they are
+    /// for an unpublished entry, or were issued for another DID. For a v1.1
+    /// or v2.0 entry, so are proofs by a key the version does not permit or
+    /// in the wrong form, which "MUST be discarded from threshold counting".
+    pub(crate) fn index_for_log(
+        &mut self,
+        versions: &std::collections::HashMap<String, Version>,
+        options: &WitnessVerifyOptions,
+    ) -> Result<(), DIDWebVHError> {
+        self.witness_version.clear();
+        self.verified.clear();
+        let records = std::mem::take(&mut self.proofs.0);
+        let mut result = Ok(());
+        for record in &records {
+            let Some(version) = versions.get(record.version_id.as_str()) else {
+                continue;
+            };
+            let id = match crate::log_entry::parse_version_id_fields(&record.version_id) {
+                Ok((id, _)) => id,
+                Err(e) => {
+                    result = Err(e);
+                    break;
+                }
+            };
+            for proof in &record.proof {
+                if version.is_v1_1_or_later()
+                    && let Err(e) = options.check_proof_shape_for(proof, *version)
+                {
+                    warn!("Discarding a witness proof for {}: {e}", record.version_id);
+                    continue;
+                }
+                self.index_proof(&record.version_id, id, proof);
+            }
+        }
+        self.proofs.0 = records;
+        result
+    }
+
+    /// The did:webvh v2.0 limit on witness proofs: for each entry, no more
+    /// proofs than witnesses governing it. `limits` has the number of
+    /// witnesses for every versionId in the log; records for other versionIds
+    /// are ignored. Every proof counts, including duplicates and ones that
+    /// would not verify.
+    pub(crate) fn check_proof_limit(
+        &self,
+        limits: &std::collections::HashMap<&str, usize>,
+    ) -> Result<(), DIDWebVHError> {
+        let mut counts: HashMap<&str, usize> = HashMap::default();
+        for record in &self.proofs.0 {
+            let version_id = record.version_id.as_str();
+            let Some(limit) = limits.get(version_id) else {
+                continue;
+            };
+            let count = counts.entry(version_id).or_default();
+            *count = count.saturating_add(record.proof.len());
+            if *count > *limit {
+                return Err(DIDWebVHError::WitnessProofError(format!(
+                    "did-witness.json has more proofs for {version_id} than the {limit} \
+                     witnesses governing it, which did:webvh:2.0 does not allow"
+                )));
+            }
+        }
         Ok(())
     }
 
@@ -165,11 +256,12 @@ impl WitnessProofCollection {
                 "Couldn't open Witness Proofs file ({file_path}): {e}",
             ))
         })?;
-        let proofs: WitnessProofShadow = serde_json::from_reader(file).map_err(|e| {
-            DIDWebVHError::WitnessProofError(format!(
-                "Couldn't deserialize Witness Proofs Data from file ({file_path}): {e}",
-            ))
-        })?;
+        let proofs: WitnessProofShadow =
+            serde_json::from_reader(BufReader::new(file)).map_err(|e| {
+                DIDWebVHError::WitnessProofError(format!(
+                    "Couldn't deserialize Witness Proofs Data from file ({file_path}): {e}",
+                ))
+            })?;
 
         Ok(WitnessProofCollection {
             proofs,
@@ -246,6 +338,7 @@ impl WitnessProofCollection {
         }
 
         self.witness_version = new_proofs_state.witness_version;
+        self.verified.clear();
 
         Ok(())
     }
@@ -273,7 +366,9 @@ impl WitnessProofCollection {
 
             // Walk through each proof for this versionID
             for p in &v.proof {
-                if let Some((_, proof_id, _)) = self.witness_version.get_mut(&p.verification_method)
+                if let Some((_, proof_id, _)) = self
+                    .witness_version
+                    .get_mut(&witness_index_key(&p.verification_method))
                 {
                     if &id > proof_id {
                         *proof_id = id;
@@ -281,7 +376,7 @@ impl WitnessProofCollection {
                 } else {
                     // Create new witness record
                     self.witness_version.insert(
-                        p.verification_method.clone(),
+                        witness_index_key(&p.verification_method),
                         (v.version_id.clone(), id, p.clone()),
                     );
                 }
@@ -308,7 +403,7 @@ impl WitnessProofCollection {
 
             // Remove older proofs
             v.proof
-                .retain(|p| &id >= if let Some((_, proof_id, _)) = self.witness_version.get(&p.verification_method) { proof_id } else {&0});
+                .retain(|p| &id >= if let Some((_, proof_id, _)) = self.witness_version.get(&witness_index_key(&p.verification_method)) { proof_id } else {&0});
 
             // If version has no proofs, then remove it
              !v.proof.is_empty()

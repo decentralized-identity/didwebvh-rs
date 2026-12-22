@@ -4,7 +4,7 @@
 
 use crate::{
     DIDWebVHError, DIDWebVHState, ensure_object_mut, log_entry_state::LogEntryState,
-    resolve::implicit::update_implicit_services,
+    resolve::implicit::update_implicit_services, url::WebVHURL,
 };
 use serde_json::Value;
 
@@ -13,6 +13,7 @@ impl DIDWebVHState {
     /// Will change the DID ID's as required
     /// NOTE: You may still want to check the resulting DID Document for validity
     pub fn to_web_did(&self) -> Result<Value, DIDWebVHError> {
+        self.refuse_missed_heartbeat()?;
         if let Some(log_entry) = self.log_entries.last() {
             log_entry.to_web_did()
         } else {
@@ -21,6 +22,17 @@ impl DIDWebVHState {
                 "No log entries available for did:web conversion".to_string(),
             ))
         }
+    }
+
+    /// A DID whose v2.0 heartbeat was missed has no current document to
+    /// convert.
+    fn refuse_missed_heartbeat(&self) -> Result<(), DIDWebVHError> {
+        if self.heartbeat_missed() {
+            return Err(DIDWebVHError::DeactivatedError(
+                "the DID's heartbeat was missed, so it has no current DID document".to_string(),
+            ));
+        }
+        Ok(())
     }
 
     /// Takes a did:webvh ID and converts it to a did:web ID
@@ -95,7 +107,7 @@ impl DIDWebVHState {
             }
             None => host.to_string(),
         };
-        if host.is_empty() || host.starts_with('%') {
+        if host.is_empty() || (host.starts_with('%') && !host.starts_with("%5B")) {
             return None;
         }
 
@@ -120,6 +132,7 @@ impl DIDWebVHState {
     ///
     /// See [`to_scid_did_document`] for what changes.
     pub fn to_scid_did(&self) -> Result<Value, DIDWebVHError> {
+        self.refuse_missed_heartbeat()?;
         if let Some(log_entry) = self.log_entries.last() {
             to_scid_did_document(log_entry.get_state())
         } else {
@@ -232,7 +245,7 @@ impl LogEntryState {
             ));
         }
 
-        to_web_did(state)
+        to_web_did(state, self.get_webvh_version().has_implicit_services())
     }
 }
 
@@ -257,7 +270,7 @@ fn replace_webvh_prefix(input: &str) -> String {
     result
 }
 
-fn to_web_did(old_state: &Value) -> Result<Value, DIDWebVHError> {
+fn to_web_did(old_state: &Value, implicit_services: bool) -> Result<Value, DIDWebVHError> {
     // What is the new DID?
     let (webvh_did, web_did) = if let Some(id) = old_state.get("id")
         && let Some(id_str) = id.as_str()
@@ -272,10 +285,18 @@ fn to_web_did(old_state: &Value) -> Result<Value, DIDWebVHError> {
         ));
     };
 
+    if WebVHURL::parse_did_url(&webvh_did).is_ok_and(|url| url.has_ip_host()) {
+        return Err(DIDWebVHError::DIDError(
+            "did:web does not permit IP addresses, so this DID has no did:web form".to_string(),
+        ));
+    }
+
     let service = old_state.get("service");
     let mut old_state = old_state.clone();
-    // Add implicit WebVH Services if not present
-    update_implicit_services(service, &mut old_state, &webvh_did)?;
+    // Add implicit WebVH Services if not present (did:webvh v2.0 has none)
+    if implicit_services {
+        update_implicit_services(service, &mut old_state, &webvh_did)?;
+    }
 
     let did_doc = serde_json::to_string(&old_state)
         .map_err(|e| DIDWebVHError::DIDError(format!("Couldn't serialize state: {}", e)))?;
@@ -381,7 +402,7 @@ mod tests {
     fn test_id_conversion() {
         let old_state = json!({"id": "did:webvh:acme1234:affinidi.com:path"});
 
-        let new_state = to_web_did(&old_state).expect("Couldn't convert to did:web");
+        let new_state = to_web_did(&old_state, true).expect("Couldn't convert to did:web");
         assert_eq!(
             new_state
                 .get("id")
@@ -405,21 +426,21 @@ mod tests {
     fn test_missing_id() {
         let old_state = json!({"not_id": "did:webvh:acme1234:affinidi.com:path"});
 
-        assert!(to_web_did(&old_state).is_err());
+        assert!(to_web_did(&old_state, true).is_err());
     }
 
     #[test]
     fn test_not_object() {
         let old_state = Value::String("Not an object".to_string());
 
-        assert!(to_web_did(&old_state).is_err());
+        assert!(to_web_did(&old_state, true).is_err());
     }
 
     #[test]
     fn test_also_known_as_empty() {
         let old_state = json!({"id": "did:webvh:acme1234:affinidi.com"});
 
-        let did_web = to_web_did(&old_state).expect("Couldn't convert to did:web");
+        let did_web = to_web_did(&old_state, true).expect("Couldn't convert to did:web");
 
         let also_known_as: Vec<String> = serde_json::from_value(
             did_web
@@ -437,7 +458,7 @@ mod tests {
     fn test_also_known_as_existing_webvh() {
         let old_state = json!({"id": "did:webvh:acme1234:affinidi.com", "alsoKnownAs": ["did:webvh:acme1234:affinidi.com"]});
 
-        let did_web = to_web_did(&old_state).expect("Couldn't convert to did:web");
+        let did_web = to_web_did(&old_state, true).expect("Couldn't convert to did:web");
 
         let also_known_as: Vec<String> = serde_json::from_value(
             did_web
@@ -455,7 +476,7 @@ mod tests {
     fn test_also_known_as_existing_web() {
         let old_state = json!({"id": "did:webvh:acme1234:affinidi.com", "alsoKnownAs": ["did:web:affinidi.com"]});
 
-        let did_web = to_web_did(&old_state).expect("Couldn't convert to did:web");
+        let did_web = to_web_did(&old_state, true).expect("Couldn't convert to did:web");
 
         let also_known_as: Vec<String> = serde_json::from_value(
             did_web
@@ -474,7 +495,7 @@ mod tests {
     fn test_also_known_as_existing_many() {
         let old_state = json!({"id": "did:webvh:acme1234:affinidi.com", "alsoKnownAs": ["did:web:affinidi.com", "did:webvh:acme1234:affinidi.com", "did:web:unknown.com", "did:web:another.alias"]});
 
-        let did_web = to_web_did(&old_state).expect("Couldn't convert to did:web");
+        let did_web = to_web_did(&old_state, true).expect("Couldn't convert to did:web");
 
         let also_known_as: Vec<String> = serde_json::from_value(
             did_web
@@ -499,7 +520,7 @@ mod tests {
     fn test_services_none() {
         let old_state = json!({"id": "did:webvh:acme1234:affinidi.com"});
 
-        let did_web = to_web_did(&old_state).expect("Couldn't convert to did:web");
+        let did_web = to_web_did(&old_state, true).expect("Couldn't convert to did:web");
 
         let services: Vec<Service> = serde_json::from_value(
             did_web
@@ -726,7 +747,7 @@ mod tests {
     fn test_services_none_custom_path() {
         let old_state = json!({"id": "did:webvh:acme1234:affinidi.com:custom:path"});
 
-        let did_web = to_web_did(&old_state).expect("Couldn't convert to did:web");
+        let did_web = to_web_did(&old_state, true).expect("Couldn't convert to did:web");
 
         let services: Vec<Service> = serde_json::from_value(
             did_web

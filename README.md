@@ -5,8 +5,8 @@
 [![Rust](https://img.shields.io/badge/rust-1.95.0%2B-blue.svg?maxAge=3600)](https://github.com/decentralized-identity/didwebvh-rs)
 
 A complete implementation of the [did:webvh](https://identity.foundation/didwebvh/v1.0/)
-method in Rust. Supports version 1.0 spec, and — with the `experimental-pqc`
-feature — the post-quantum rules of the v1.1 draft.
+method in Rust. Supports version 1.0 of the spec and, behind off-by-default
+features, the v1.1 (`experimental-pqc`) and v2.0 (`experimental-v2_0`) drafts.
 
 A helpful implementation site is the [webvh DID Method Information](https://didwebvh.info/)
 site
@@ -27,7 +27,7 @@ site
 - [x] WebVH DID specification version support (v1.0 and pre-v1.0)
 - [x] Export WebVH to a did:web document
 - [x] Generate did:scid:vh alsoKnownAs alias from did:webvh DIDs
-- [x] URL validation rejects IP addresses per spec (domain names required)
+- [x] URL validation rejects IP addresses per spec (domain names required before the v2.0 draft)
 - [x] WASM friendly for inclusion in other projects (resolution only — `cli` feature excluded)
 - [x] WebVH DID Create routines to make it easier to create DIDs programmatically
 - [x] Embeddable interactive CLI flows for 3rd-party applications (`cli` feature)
@@ -48,7 +48,7 @@ Add this to your `Cargo.toml`:
 
 ```toml
 [dependencies]
-didwebvh-rs = "0.11.0"
+didwebvh-rs = "0.12"
 ```
 
 Then:
@@ -154,14 +154,15 @@ observable there, and reqwest's wasm client follows redirects.
 | `rustls` | no | Use `rustls` TLS backend (implies `network`). |
 | `native-tls` | no | Use platform-native TLS backend (implies `network`). |
 | `cli` | no | Interactive CLI flows for DID creation and updates. Adds `dialoguer` and `console`. Not included in WASM builds. |
-| `experimental-pqc` | no | **Experimental: the did:webvh v1.1 draft.** Reads and writes `did:webvh:1.1`, which adds the post-quantum cryptosuites `mldsa44-jcs-2024` and `mldsa65-jcs-2024`. The draft may still change. See README "Experimental PQC support" below. |
+| `experimental-pqc` | no | **Experimental, draft spec.** Resolves and writes did:webvh v1.1 logs, which add post-quantum (ML-DSA) keys. Without it, a `did:webvh:1.1` log is refused. Does not change how v1.0 logs are handled. See "Experimental did:webvh v1.1" below. |
+| `experimental-v2_0` | no | **Experimental, draft spec.** Resolves and writes did:webvh v2.0 logs. Without it, a `did:webvh:2.0` log is refused. Includes `experimental-pqc`. See "Experimental did:webvh v2.0" below. |
 | `arbitrary` | no | Implements [`arbitrary::Arbitrary`](https://crates.io/crates/arbitrary) on the public log-entry and parameters types for structure-aware fuzzing. No effect on default builds and no new always-on dependency. See README "Fuzzing" below. |
 
 To use the library without network support (e.g. for local file validation only):
 
 ```toml
 [dependencies]
-didwebvh-rs = { version = "0.11.0", default-features = false }
+didwebvh-rs = { version = "0.12", default-features = false }
 ```
 
 ## Convenience API
@@ -290,7 +291,7 @@ DID creation and management experience as the built-in wizard.
 
 ```toml
 [dependencies]
-didwebvh-rs = { version = "0.11.0", features = ["cli"] }
+didwebvh-rs = { version = "0.12", features = ["cli"] }
 ```
 
 ### Interactive DID Creation
@@ -328,8 +329,9 @@ it is automatically replaced with the actual DID identifier (including SCID) dur
 
 ### Interactive DID Updates
 
-Update an existing DID with the same guided flow. Supports three operations:
-modifying the document/parameters, migrating to a new domain, or revoking the DID.
+Update an existing DID with the same guided flow: modify the document or
+parameters, migrate to a new domain, revoke the DID, or (with a draft-version
+feature) upgrade it to a later did:webvh version.
 
 ```rust
 use didwebvh_rs::prelude::*;
@@ -408,6 +410,16 @@ This tool will save the output to
 
 - did.jsonl (LogEntries)
 - did-witness.json (Witness Proofs)
+
+To compare did:webvh 1.0 with the drafts on the same 10-year scenario
+(120 monthly key rotations, 3 witnesses), add `--spec`:
+
+```Bash
+cargo run --release --example generate_history \
+    --features experimental-pqc -- --spec v1.1 -k ml-dsa-65
+cargo run --release --example generate_history \
+    --features experimental-v2_0 -- --spec v2.0 -k ml-dsa-65
+```
 
 ### Criterion Benchmarks (stable Rust)
 
@@ -570,23 +582,171 @@ let config = CreateDIDConfig::builder()
 The `sign_witness_proofs()` function is also available separately if you need
 to sign witness proofs outside of the full DID creation flow.
 
-## Experimental PQC support
+## Experimental did:webvh v1.1
 
-The `experimental-pqc` Cargo feature implements the post-quantum rules of
-the did:webvh **v1.1 draft**
-([decentralized-identity/didwebvh#324](https://github.com/decentralized-identity/didwebvh/pull/324)).
-The draft may still change; enable the feature for interop testing.
+The `experimental-pqc` feature implements the **draft** did:webvh v1.1 as
+written in
+[decentralized-identity/didwebvh#324](https://github.com/decentralized-identity/didwebvh/pull/324).
+The draft is not merged and may still change. v1.1 logs written now may not
+resolve with a later version of this crate: use it for interop testing only.
 
 ```toml
 [dependencies]
-didwebvh-rs = { version = "0.11.0", features = ["experimental-pqc"] }
+didwebvh-rs = { version = "0.12", features = ["experimental-pqc"] }
 ```
 
-### What v1.1 permits
+v1.1 is v1.0 plus post-quantum keys. `updateKeys`, pre-rotation, witnesses and
+the SCID work as they do in v1.0. What a v1.1 log
+(`"method": "did:webvh:1.1"`) adds:
 
-A DID opts in with `method: did:webvh:1.1` (`Version::V1_1`), on its first
-entry or on a later one (an upgrade; a DID never moves back to 1.0). Under
-1.1, log-entry and witness proofs may use:
+- **ML-DSA keys** may sign log entries and witness proofs: see the
+  cryptosuites table below.
+- **A post-quantum proof cannot be dropped.** Once an entry has one, every
+  later entry must have one. Keep at least one ML-DSA key in `updateKeys`, or
+  its hash in `nextKeyHashes`, from then on, or the DID can no longer be
+  updated.
+- **Proof sets.** An entry may have several proofs, each by a different
+  authorized key, and every one is verified.
+- **Each key has one form.** ML-DSA keys are base64url multikeys (`u…`) in
+  `updateKeys`, `nextKeyHashes` input and witness ids, and their verification
+  method is `did:key:u…#vm`
+  ([did-key-spec#78](https://github.com/w3c-ccg/did-key-spec/pull/78)).
+  Ed25519 keeps `did:key:z6Mk…#z6Mk…`. Any other form is refused.
+  `did_key::generate_did_key` produces the right form, and the hash for
+  `nextKeyHashes` is `Secret::get_public_multikey_hash()`.
+- **New witnesses approve the entry that adds them**, when the DID had none
+  before.
+
+```rust
+use didwebvh_rs::prelude::*;
+use std::sync::Arc;
+
+let (_, ed) = generate_did_key(KeyType::Ed25519)?;
+let (_, pq) = generate_did_key(KeyType::MlDsa65)?;
+
+let params = Parameters {
+    method: Some(Version::V1_1),
+    update_keys: Some(Arc::new(vec![
+        Multibase::new(ed.get_public_multikey()?),
+        Multibase::new(pq.get_public_multikey()?),
+    ])),
+    ..Default::default()
+};
+let mut state = DIDWebVHState::default();
+// Two proofs: every resolver of this DID must verify both.
+state
+    .create_log_entry_with_signers(None, &doc, &params, &[&ed, &pq])
+    .await?;
+```
+
+### Upgrading a DID
+
+An upgrade keeps the SCID, and a DID never goes back to an earlier version.
+The upgrading entry is signed by a key the current version authorizes: one
+hashed in `nextKeyHashes` if pre-rotation is active, otherwise one in the
+active `updateKeys`. `DIDWebVHState::upgrade_to(version, next_key_hashes,
+signers)` and `UpdateDIDConfig::builder().method(version)` both do this.
+
+Moving a v1.0 DID to ML-DSA keys takes two entries, because v1.0 authorizes
+Ed25519 keys only. The upgrading entry introduces the ML-DSA key and is signed
+with Ed25519. The ML-DSA key signs the next one:
+
+```rust
+let config = UpdateDIDConfig::builder()
+    .state(state)
+    .signing_key(ed25519_key)
+    .method(Version::V1_1)
+    .update_keys(vec![Multibase::new(ml_dsa_key.get_public_multikey()?)])
+    .build()?;
+let result = update_did(config).await?;
+```
+
+Upgrading to v2.0 drops `updateKeys`. The upgrading entry must set a non-empty
+`nextKeyHashes`, unless pre-rotation was active.
+
+The interactive wizard (`--features cli,experimental-pqc`) offers the draft
+versions at creation and an *Upgrade* operation for existing DIDs.
+
+## Experimental did:webvh v2.0
+
+The `experimental-v2_0` feature implements the **draft** did:webvh v2.0: the
+v2.0-alpha text plus these open pull requests of
+[decentralized-identity/didwebvh](https://github.com/decentralized-identity/didwebvh).
+None of them is merged, and any of them may change or be dropped. Use it for
+interop testing only.
+
+```toml
+[dependencies]
+didwebvh-rs = { version = "0.12", features = ["experimental-v2_0"] }
+```
+
+A v2.0 log (`"method": "did:webvh:2.0"`) has v1.1's cryptosuites, key forms,
+proof sets and post-quantum rule. A DID can move to it from v1.0 or v1.1. It
+changes how keys and witnesses are named
+([#316](https://github.com/decentralized-identity/didwebvh/pull/316),
+[#319](https://github.com/decentralized-identity/didwebvh/pull/319)):
+
+- **No `updateKeys`.** An entry that has it is refused.
+- **The creators are bound into the SCID.** The `versionId` input to the
+  SCID is the *signing key string*: every key that signs the first
+  entry, as a multikey, sorted and joined by single spaces. Exactly that
+  set must sign the first entry. `create_did` signs it with every
+  authorization key.
+- **Later keys are authorized by hash.** Each key that signs a later
+  entry must have its hash in the active `nextKeyHashes`. That list is
+  required in the first entry and carries forward until replaced
+  (`DIDWebVHState::rotate_next_key_hashes()`). `nextKeyHashes: []` stops all
+  updates, and is what `deactivate` sets.
+- **Used keys cannot be committed again.** A key that has signed an
+  entry, or was in a v1.x `updateKeys`, may never be put in a later
+  `nextKeyHashes`, including one in the entry it signs.
+- **Witnesses are identified by hash.** A witness `id` is the hash of the
+  witness's multikey instead of its `did:key`. `Witnesses::to_hashed()`
+  converts a list. A list set under v1.x stays valid, with its `did:key`
+  ids, until an entry replaces it.
+
+And beyond keys and witnesses:
+
+- **No implicit services.** `#files` and `#whois` are no longer added to the
+  document, or to its did:web export. Entries of earlier versions still get
+  them.
+- **Strict identifiers.** A domain name is written in ASCII (`xn--…` for an
+  international name), and two DIDs are the same only if they match character
+  for character, apart from the case of percent-encoding.
+- **`heartbeat`** ([#318](https://github.com/decentralized-identity/didwebvh/pull/318)).
+  An ISO 8601 duration such as `P30D`, within which every entry must be
+  followed by the next. It can never be changed. Miss it once and the DID is
+  deactivated for good: resolution succeeds with `deactivated: true` and no
+  document, and versions published in time can still be asked for.
+- **Optional `state`** ([#320](https://github.com/decentralized-identity/didwebvh/pull/320)).
+  An entry that does not change the document is written without it.
+  `LogEntry::get_state()` still returns the document in effect, and
+  `published_state()` returns what the entry itself contains.
+- **IP address DIDs** ([#329](https://github.com/decentralized-identity/didwebvh/pull/329)),
+  such as `did:webvh:{SCID}:203.0.113.10` or
+  `did:webvh:{SCID}:%5B2001%3Adb8%3A%3A1%5D`. Addresses that are not public
+  are not contacted unless you choose `HostPolicy::AllowPrivate`. Such a DID
+  has no did:web form.
+- **Witness proof limit** ([#321](https://github.com/decentralized-identity/didwebvh/pull/321)).
+  `did-witness.json` may hold no more proofs for an entry than the entry has
+  witnesses.
+
+```rust
+// Upgrade a v1.0 or v1.1 DID, and promise an entry at least every 90 days.
+let config = UpdateDIDConfig::builder()
+    .state(state)
+    .signing_key(signing_key)
+    .method(Version::V2_0)
+    .next_key_hashes(vec![Multibase::new(next.get_public_multikey_hash()?)])
+    .heartbeat("P90D")
+    .build()?;
+let result = update_did(config).await?;
+```
+
+## Post-quantum cryptosuites
+
+did:webvh v1.1 and v2.0 permit these suites for log-entry and witness proofs.
+v1.0 permits `eddsa-jcs-2022` only, whatever features are enabled.
 
 | Key type | Cryptosuite | Multikey |
 |---|---|---|
@@ -594,68 +754,27 @@ entry or on a later one (an upgrade; a DID never moves back to 1.0). Under
 | ML-DSA-44 | `mldsa44-jcs-2024` | `ukC…` |
 | ML-DSA-65 | `mldsa65-jcs-2024` | `ukS…` |
 
-- **A proof's suite must be the one its key's type takes**; a relabelled
-  proof is refused. RDFC suites are never accepted.
-- **`mldsa87-jcs-2024` is pending** in v1.1 (not yet defined by the W3C
-  Quantum-Resistant Cryptosuites draft): it is refused, as is SLH-DSA, which
-  v1.1 does not list.
-- **No going back.** Once an entry has a post-quantum proof, every later
-  entry must have one. Keep a post-quantum key in `updateKeys` (or a hash of
-  one in `nextKeyHashes`).
-- **Proof sets.** An entry may carry several proofs (Ed25519 and ML-DSA, say),
-  each by a different authorized key. Every proof is verified.
-- **Encodings.** An ML-DSA multikey is base64url (`u`) in `updateKeys`, as the
-  `nextKeyHashes` hash input and in witness ids. A proof's `verificationMethod`
-  is `did:key:u…#vm` (w3c-ccg/did-key-spec#78; the comment proposing it for
-  v1.1 is on #324). The base58btc form earlier releases wrote, and the
-  `did:key:u…#u…` verification method, are still accepted.
-- Under `did:webvh:1.0` only `eddsa-jcs-2022` is accepted, with or without
-  the feature. A build without the feature refuses `did:webvh:1.1`.
-
-```rust
-use std::sync::Arc;
-use didwebvh_rs::{
-    DIDWebVHState, Multibase, Version, did_key::generate_did_key,
-    parameters::Parameters, prelude::KeyType,
-};
-
-// did:key:u… with the verification method did:key:u…#vm
-let (_did, key) = generate_did_key(KeyType::MlDsa65)?;
-let params = Parameters {
-    method: Some(Version::V1_1),
-    update_keys: Some(Arc::new(vec![Multibase::new(key.get_public_multikey()?)])),
-    ..Default::default()
-};
-let mut state = DIDWebVHState::default();
-state.create_log_entry(None, &document, &params, &key).await?;
-```
-
-### Try it from the examples
+A proof's suite must be the one its key's type takes. `mldsa87-jcs-2024` is
+refused because the drafts still list it as pending, and so is SLH-DSA, which
+they do not list.
 
 Every example under `examples/` takes a `--key-type` flag. The post-quantum
-values exist only with the feature, and create a `did:webvh:1.1` DID:
+values need the `experimental-pqc` feature, and create a `did:webvh:1.1` DID:
 
 ```bash
 cargo run --features experimental-pqc --example create -- --key-type ml-dsa-44
-cargo run --features experimental-pqc --example create -- --key-type ml-dsa-65
-
-# Rotate keys across two ML-DSA-44 generations
-cargo run --features experimental-pqc --example rotate_keys -- --key-type ml-dsa-44
+cargo run --features experimental-pqc --example rotate_keys -- --key-type ml-dsa-65
 
 # Benchmark a 120-entry history signed with ML-DSA-44, with 3 witnesses
 cargo run --release --features experimental-pqc --example generate_history -- \
     --key-type ml-dsa-44 -c 120 -w 3
 ```
 
-The interactive wizard (`--features cli,experimental-pqc`) offers post-quantum
-keys for the DID document, and creates a `did:webvh:1.1` DID when it is given
-post-quantum update keys (`CreateDIDConfig::authorization_keys`).
-
 ### Runtime opt-in for other witness suites
 
 `WitnessVerifyOptions::with_extra_allowed_suite` accepts a witness
-cryptosuite the active version does not permit — an ML-DSA witness proof on
-a `did:webvh:1.0` entry, say — without rebuilding the crate. The suite must
+cryptosuite the active version does not permit, such as an ML-DSA witness proof
+on a `did:webvh:1.0` entry. It needs the `experimental-pqc` feature. The suite must
 still take the witness key's type.
 
 ```rust

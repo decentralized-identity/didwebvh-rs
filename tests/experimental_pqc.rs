@@ -6,8 +6,13 @@
 //! - [`ml_dsa_logs_create_update_pre_rotate_and_validate`] — a whole
 //!   `did:webvh:1.1` log on `mldsa44-jcs-2024` / `mldsa65-jcs-2024`: create,
 //!   update the document, rotate under pre-rotation, validate. Update keys and
-//!   next key hashes are base64url (`u`), as v1.1 requires; the base58btc form
-//!   earlier releases wrote still authorizes the same key.
+//!   next key hashes are base64url (`u`), as v1.1 requires.
+//! - [`base58btc_ml_dsa_update_keys_are_refused`],
+//!   [`verification_method_has_one_form`] — "each key has exactly one multikey
+//!   string", and failure example 9.
+//! - [`proof_sets`], [`upgrade_from_v1_0`],
+//!   [`upgrade_from_v1_0_with_pre_rotation`] — v1.1 §"Authorized Keys" and
+//!   §"Upgrading from v1.0 to v1.1".
 //! - [`post_quantum_keys_need_did_webvh_1_1`] — v1.0 permits `eddsa-jcs-2022`
 //!   only (v1.1 failure example 8): creation refuses an ML-DSA signer, and
 //!   resolution refuses an ML-DSA proof on a v1.0 entry.
@@ -77,18 +82,6 @@ fn hash_param(key: &Secret) -> Arc<Vec<Multibase>> {
     )])
 }
 
-/// `key_param` in the base58btc (`z`) form earlier releases wrote.
-fn key_param_z(key: &Secret) -> Arc<Vec<Multibase>> {
-    Arc::new(vec![Multibase::new(key.get_public_keymultibase().unwrap())])
-}
-
-/// `hash_param` over the base58btc (`z`) form earlier releases wrote.
-fn hash_param_z(key: &Secret) -> Arc<Vec<Multibase>> {
-    Arc::new(vec![Multibase::new(
-        key.get_public_keymultibase_hash().unwrap(),
-    )])
-}
-
 /// Marks every entry unvalidated, as a freshly loaded log is.
 fn reset(state: &mut DIDWebVHState) {
     for entry in state.log_entries_mut() {
@@ -100,12 +93,7 @@ fn reset(state: &mut DIDWebVHState) {
 /// a genesis entry committing to the next key's hash, a pre-rotated key
 /// rotation that also changes the document, and a further update — then
 /// validates the whole log from scratch.
-async fn create_update_pre_rotate_and_validate(
-    key_type: KeyType,
-    suite: CryptoSuite,
-    key_param: fn(&Secret) -> Arc<Vec<Multibase>>,
-    hash_param: fn(&Secret) -> Arc<Vec<Multibase>>,
-) {
+async fn create_update_pre_rotate_and_validate(key_type: KeyType, suite: CryptoSuite) {
     let base_time = SystemTime::now() - Duration::from_secs(100);
     let (_, k1) = generate_did_key(key_type).expect("generate K1");
     let (_, k2) = generate_did_key(key_type).expect("generate K2");
@@ -200,16 +188,365 @@ async fn create_update_pre_rotate_and_validate(
 #[tokio::test]
 async fn ml_dsa_logs_create_update_pre_rotate_and_validate() {
     for (key_type, suite) in ML_DSA {
-        create_update_pre_rotate_and_validate(key_type, suite, key_param, hash_param).await;
+        create_update_pre_rotate_and_validate(key_type, suite).await;
     }
 }
 
-/// Update keys and next key hashes in the base58btc form earlier releases
-/// wrote name the same keys, so such a log still validates.
+/// Each key has exactly one multikey string: an ML-DSA update key, or a next
+/// key hash, in the base58btc (`z`) form authorizes nothing. (The crate wrote
+/// that form before 0.11.)
 #[tokio::test]
-async fn base58btc_update_keys_still_authorize() {
-    for (key_type, suite) in ML_DSA {
-        create_update_pre_rotate_and_validate(key_type, suite, key_param_z, hash_param_z).await;
+async fn base58btc_ml_dsa_update_keys_are_refused() {
+    for (key_type, _) in ML_DSA {
+        let (_, k1) = generate_did_key(key_type).unwrap();
+        let (_, k2) = generate_did_key(key_type).unwrap();
+        let z = |k: &Secret| Arc::new(vec![Multibase::new(k.get_public_keymultibase().unwrap())]);
+        let mut state = DIDWebVHState::default();
+        let template = did_doc("did:webvh:{SCID}:example.com", &k1, "https://example.com");
+        let mut params = Parameters {
+            method: Some(Version::V1_1),
+            update_keys: Some(z(&k1)),
+            ..Default::default()
+        };
+        state
+            .create_log_entry(None, &template, &params, &k1)
+            .await
+            .expect_err("a base58btc ML-DSA update key authorizes nothing");
+
+        params.update_keys = Some(key_param(&k1));
+        params.next_key_hashes = Some(Arc::new(vec![Multibase::new(
+            k2.get_public_keymultibase_hash().unwrap(),
+        )]));
+        state
+            .create_log_entry(None, &template, &params, &k1)
+            .await
+            .expect("a hash cannot be checked until its key is revealed");
+        let document = state.log_entries()[0].get_state().clone();
+        let params = Parameters {
+            update_keys: Some(z(&k2)),
+            next_key_hashes: Some(hash_param(&k1)),
+            ..Default::default()
+        };
+        state
+            .create_log_entry(None, &document, &params, &k2)
+            .await
+            .expect_err("the committed hash is not of the key's multikey");
+    }
+}
+
+/// `entry` with its first proof changed by `f`. (The entry hash does not cover
+/// proofs, and a proof does not sign its own `verificationMethod` value here:
+/// the form check comes before the signature.)
+fn with_proof(entry: &str, f: impl FnOnce(&mut serde_json::Value)) -> String {
+    let mut value: serde_json::Value = serde_json::from_str(entry).unwrap();
+    f(&mut value["proof"][0]);
+    value.to_string()
+}
+
+/// v1.1 §"Proof Verification Methods" and failure example 9: a proof names an
+/// ML-DSA key as `did:key:u…#vm` and an Ed25519 key as `did:key:z…#z…`, and in
+/// no other way.
+#[tokio::test]
+async fn verification_method_has_one_form() {
+    for key_type in [KeyType::MlDsa44, KeyType::MlDsa65, KeyType::Ed25519] {
+        let genesis = signed_genesis_json(key_type).await;
+        verify_genesis(&genesis).expect("valid as signed");
+        let value: serde_json::Value = serde_json::from_str(&genesis).unwrap();
+        let vm = value["proof"][0]["verificationMethod"].as_str().unwrap();
+        let (did, fragment) = vm.split_once('#').unwrap();
+        let multikey = did.strip_prefix("did:key:").unwrap();
+        let other = if fragment == "vm" { multikey } else { "vm" };
+        for bad in [
+            format!("{did}#{other}"),
+            format!("{did}#key-1"),
+            did.to_string(),
+            multikey.to_string(),
+        ] {
+            let entry = with_proof(&genesis, |p| p["verificationMethod"] = json!(bad));
+            let err = verify_genesis(&entry).expect_err("only one form is valid");
+            assert!(
+                !err.to_string().contains("Signature"),
+                "refused for its form, not its signature: {err}"
+            );
+        }
+    }
+}
+
+/// The v1.1 schema allows `proof` to be a single object.
+#[tokio::test]
+async fn a_single_proof_object_is_accepted() {
+    let genesis = signed_genesis_json(KeyType::MlDsa44).await;
+    let mut value: serde_json::Value = serde_json::from_str(&genesis).unwrap();
+    value["proof"] = value["proof"][0].take();
+    verify_genesis(&value.to_string()).expect("one proof object");
+}
+
+/// The state's log as JSON Lines, read back and validated as a resolver does.
+fn resolve(state: &DIDWebVHState) -> DIDWebVHState {
+    let mut resolved = DIDWebVHState::default();
+    let mut version = None;
+    for entry in state.log_entries() {
+        let line = serde_json::to_string(&entry.log_entry).unwrap();
+        let parsed = LogEntry::deserialize_string(&line, version).unwrap();
+        version = Some(parsed.get_webvh_version());
+        assert_eq!(serde_json::to_string(&parsed).unwrap(), line);
+    }
+    let path = std::env::temp_dir().join(format!(
+        "didwebvh-v1-1-{}-{}.jsonl",
+        std::process::id(),
+        state.scid()
+    ));
+    for entry in state.log_entries() {
+        entry
+            .log_entry
+            .save_to_file(path.to_str().unwrap())
+            .unwrap();
+    }
+    resolved
+        .load_log_entries_from_file(path.to_str().unwrap())
+        .unwrap();
+    std::fs::remove_file(&path).unwrap();
+    resolved.validate().unwrap().assert_complete().unwrap();
+    resolved
+}
+
+/// v1.1 §"Authorized Keys": an entry may have several proofs, each by a
+/// different authorized key. Once one is post-quantum, an Ed25519 proof alone
+/// is no longer enough (failure example 7), though Ed25519 stays authorized.
+#[tokio::test]
+async fn proof_sets() {
+    let (_, ed) = generate_did_key(KeyType::Ed25519).unwrap();
+    let (_, pq) = generate_did_key(KeyType::MlDsa44).unwrap();
+    let (_, other) = generate_did_key(KeyType::MlDsa44).unwrap();
+    let params = Parameters {
+        method: Some(Version::V1_1),
+        update_keys: Some(Arc::new(vec![
+            Multibase::new(ed.get_public_multikey().unwrap()),
+            Multibase::new(pq.get_public_multikey().unwrap()),
+        ])),
+        ..Default::default()
+    };
+    let template = did_doc("did:webvh:{SCID}:example.com", &ed, "https://example.com/1");
+    let mut state = DIDWebVHState::default();
+    for (signers, why) in [
+        (vec![&ed, &ed], "twice"),
+        (vec![&ed, &other], "does not match any updateKey"),
+        (vec![], "at least one"),
+    ] {
+        let signers: Vec<&dyn didwebvh_rs::prelude::Signer> =
+            signers.into_iter().map(|k| k as _).collect();
+        let err = state
+            .create_log_entry_with_signers(None, &template, &params, &signers)
+            .await
+            .expect_err(why);
+        assert!(err.to_string().contains(why), "{err}");
+    }
+    state
+        .create_log_entry_with_signers(None, &template, &params, &[&ed, &pq])
+        .await
+        .unwrap();
+    let document = state.log_entries()[0].get_state().clone();
+    let err = state
+        .create_log_entry(None, &document, &Parameters::default(), &ed)
+        .await
+        .expect_err("the post-quantum proof was dropped");
+    assert!(err.to_string().contains("post-quantum"), "{err}");
+    state
+        .create_log_entry(None, &document, &Parameters::default(), &pq)
+        .await
+        .unwrap();
+    let resolved = resolve(&state);
+    assert_eq!(resolved.log_entries()[0].log_entry.get_proofs().len(), 2);
+}
+
+/// v1.1 §"Upgrading from v1.0 to v1.1", without pre-rotation: an Ed25519 key
+/// signs the upgrading entry, which adds the ML-DSA key to `updateKeys`; that
+/// key signs the next one. A later entry cannot go back to v1.0.
+#[tokio::test]
+async fn upgrade_from_v1_0() {
+    let (_, ed) = generate_did_key(KeyType::Ed25519).unwrap();
+    let (_, pq) = generate_did_key(KeyType::MlDsa65).unwrap();
+    let mut state = DIDWebVHState::default();
+    let params = Parameters {
+        update_keys: Some(key_param(&ed)),
+        ..Default::default()
+    };
+    state
+        .create_log_entry(
+            None,
+            &did_doc("did:webvh:{SCID}:example.com", &ed, "https://example.com"),
+            &params,
+            &ed,
+        )
+        .await
+        .unwrap();
+    let config = didwebvh_rs::update::UpdateDIDConfig::builder()
+        .state(state)
+        .signing_key(ed.clone())
+        .method(Version::V1_1)
+        .update_keys(vec![Multibase::new(pq.get_public_multikey().unwrap())])
+        .build()
+        .unwrap();
+    let mut state = didwebvh_rs::update::update_did(config)
+        .await
+        .unwrap()
+        .into_state();
+    state
+        .deactivate(&ed)
+        .await
+        .expect_err("the Ed25519 key was replaced");
+    let document = state.log_entries()[1].get_state().clone();
+    let downgrade = Parameters {
+        method: Some(Version::V1_0),
+        ..Default::default()
+    };
+    state
+        .create_log_entry(None, &document, &downgrade, &pq)
+        .await
+        .expect_err("no downgrade");
+    state.deactivate(&pq).await.unwrap();
+
+    let resolved = resolve(&state);
+    let versions: Vec<Version> = resolved
+        .log_entries()
+        .iter()
+        .map(|e| e.log_entry.get_webvh_version())
+        .collect();
+    assert_eq!(versions, [Version::V1_0, Version::V1_1, Version::V1_1]);
+}
+
+/// The same with pre-rotation active: the committed Ed25519 key signs the
+/// upgrading entry, which commits to the ML-DSA key's hash. Deactivating then
+/// takes two entries, as under v1.0.
+#[tokio::test]
+async fn upgrade_from_v1_0_with_pre_rotation() {
+    let (_, k1) = generate_did_key(KeyType::Ed25519).unwrap();
+    let (_, k2) = generate_did_key(KeyType::Ed25519).unwrap();
+    let (_, pq) = generate_did_key(KeyType::MlDsa44).unwrap();
+    let mut state = DIDWebVHState::default();
+    let params = Parameters {
+        update_keys: Some(key_param(&k1)),
+        next_key_hashes: Some(hash_param(&k2)),
+        ..Default::default()
+    };
+    state
+        .create_log_entry(
+            None,
+            &did_doc("did:webvh:{SCID}:example.com", &k1, "https://example.com"),
+            &params,
+            &k1,
+        )
+        .await
+        .unwrap();
+    let next = || Some(vec![hash_param(&pq)[0].clone()]);
+    state
+        .upgrade_to(Version::V1_1, next(), &[&k1])
+        .await
+        .expect_err("not the committed key");
+    state
+        .upgrade_to(Version::V1_1, None, &[&k2])
+        .await
+        .expect_err("pre-rotation needs new hashes");
+    state
+        .upgrade_to(Version::V1_1, next(), &[&k2])
+        .await
+        .unwrap();
+
+    let config = didwebvh_rs::update::UpdateDIDConfig::builder()
+        .state(state)
+        .signing_key(pq)
+        .deactivate(true)
+        .build()
+        .unwrap();
+    let state = didwebvh_rs::update::update_did(config)
+        .await
+        .unwrap()
+        .into_state();
+    let resolved = resolve(&state);
+    assert_eq!(resolved.log_entries().len(), 4);
+    assert!(resolved.deactivated());
+}
+
+/// "If the `witness` property is updated from `{}`, the change is immediately
+/// active": the entry adding the first witnesses needs their approval.
+#[tokio::test]
+async fn new_witnesses_approve_the_entry_that_adds_them() {
+    let (_, key) = generate_did_key(KeyType::MlDsa44).unwrap();
+    let (did, witness) = generate_did_key(KeyType::MlDsa44).unwrap();
+    let mut state = DIDWebVHState::default();
+    let params = Parameters {
+        method: Some(Version::V1_1),
+        update_keys: Some(key_param(&key)),
+        ..Default::default()
+    };
+    let template = did_doc("did:webvh:{SCID}:example.com", &key, "https://example.com");
+    state
+        .create_log_entry(None, &template, &params, &key)
+        .await
+        .unwrap();
+    let document = state.log_entries()[0].get_state().clone();
+    let params = Parameters {
+        witness: Some(Arc::new(didwebvh_rs::witness::Witnesses::Value {
+            threshold: 1,
+            witnesses: vec![didwebvh_rs::witness::Witness::new(did)],
+        })),
+        ..Default::default()
+    };
+    state
+        .create_log_entry(None, &document, &params, &key)
+        .await
+        .unwrap();
+
+    reset(&mut state);
+    let err = state
+        .validate()
+        .expect_err("the new witness has not approved");
+    assert!(err.to_string().contains("threshold"), "{err}");
+
+    let version_id = state.log_entries()[1].get_version_id().to_string();
+    let proof = DataIntegrityProof::sign(
+        &json!({ "versionId": version_id }),
+        &witness,
+        SignOptions::new(),
+    )
+    .await
+    .unwrap();
+    state
+        .witness_proofs_mut()
+        .add_proof(&version_id, &proof, false)
+        .unwrap();
+    reset(&mut state);
+    state.validate().unwrap().assert_complete().unwrap();
+}
+
+/// v1.1 names witnesses by `did:key`, as v1.0 does; only v2.0 uses hashes.
+#[tokio::test]
+async fn witness_ids_are_did_keys() {
+    let (_, key) = generate_did_key(KeyType::MlDsa44).unwrap();
+    let (did, witness) = generate_did_key(KeyType::MlDsa65).unwrap();
+    for (id, ok) in [
+        (did, true),
+        (witness.get_public_multikey_hash().unwrap(), false),
+    ] {
+        let params = Parameters {
+            method: Some(Version::V1_1),
+            update_keys: Some(key_param(&key)),
+            witness: Some(Arc::new(didwebvh_rs::witness::Witnesses::Value {
+                threshold: 1,
+                witnesses: vec![didwebvh_rs::witness::Witness::new(id)],
+            })),
+            ..Default::default()
+        };
+        let result = DIDWebVHState::default()
+            .create_log_entry(
+                None,
+                &did_doc("did:webvh:{SCID}:example.com", &key, "https://example.com"),
+                &params,
+                &key,
+            )
+            .await
+            .map(|_| ());
+        assert_eq!(result.is_ok(), ok, "{result:?}");
     }
 }
 
@@ -314,7 +651,7 @@ async fn an_unknown_method_is_refused() {
     let err = verify_genesis(&with_method(&genesis, "did:webvh:9.9"))
         .expect_err("an unknown method must be refused");
     assert!(
-        err.to_string().contains("Unsupported didwebvh method"),
+        err.to_string().contains("Unsupported parameters.method"),
         "{err}"
     );
 }

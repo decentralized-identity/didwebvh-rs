@@ -4,7 +4,7 @@
 
 use affinidi_data_integrity::crypto_suites::CryptoSuite;
 
-use crate::{DIDWebVHError, Multibase};
+use crate::{DIDWebVHError, Multibase, Version, key_auth};
 use serde::{
     Deserialize, Deserializer, Serialize, Serializer, de::Error as _, ser::SerializeStruct,
 };
@@ -18,7 +18,7 @@ pub mod validate;
 /// didwebvh §"The Witness Proofs File" requires witness Data Integrity
 /// proofs with `proofPurpose` of `assertionMethod` and a cryptosuite the
 /// version of the witnessed entry permits: `eddsa-jcs-2022` under 1.0; under
-/// 1.1 also `mldsa44-jcs-2024` and `mldsa65-jcs-2024`
+/// 1.1 and 2.0 also `mldsa44-jcs-2024` and `mldsa65-jcs-2024`
 /// ([`crate::Version::suite_for_key`]). `WitnessVerifyOptions` lets a caller
 /// additively widen the accepted cryptosuite set (for example, to interop
 /// with an implementation that emits post-quantum witness proofs on 1.0
@@ -194,6 +194,54 @@ impl Witnesses {
         Ok(())
     }
 
+    /// [`Self::validate`], and the form each `id` takes in a list set by an
+    /// entry of `version`: a `did:key` under v1.0 and v1.1, the hash of the
+    /// witness's multikey under v2.0.
+    pub(crate) fn validate_for(&self, version: Version) -> Result<(), DIDWebVHError> {
+        self.validate()?;
+        let hashed = version.is_v2_0_or_later();
+        for witness in self.witnesses().into_iter().flatten() {
+            if witness.is_hashed() != hashed {
+                // An ML-DSA did:key is thousands of characters long.
+                let witness: String = witness.id.as_str().chars().take(64).collect();
+                return Err(DIDWebVHError::parameter(
+                    "witness",
+                    if hashed {
+                        format!(
+                            "witness id ({witness}) must be the hash of the witness's multikey \
+                             (Qm...) in a {version} entry; Witnesses::to_hashed converts a list"
+                        )
+                    } else {
+                        format!("witness id ({witness}) must be a did:key in a {version} entry")
+                    },
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    /// This configuration with every witness identified by the hash of its
+    /// multikey, as a `witness` parameter set in a did:webvh v2.0
+    /// entry requires.
+    #[must_use]
+    pub fn to_hashed(&self) -> Witnesses {
+        match self {
+            Witnesses::Empty {} => Witnesses::Empty {},
+            Witnesses::Value {
+                threshold,
+                witnesses,
+            } => Witnesses::Value {
+                threshold: *threshold,
+                witnesses: witnesses
+                    .iter()
+                    .map(|w| Witness {
+                        id: Multibase::new(w.key_hash()),
+                    })
+                    .collect(),
+            },
+        }
+    }
+
     /// Returns witnesses if they exist
     pub fn witnesses(&self) -> Option<&[Witness]> {
         match self {
@@ -213,12 +261,15 @@ impl Witnesses {
 
 /// Single Witness Node
 ///
-/// Per didwebvh 1.0 § "Witnesses" the `id` of a witness MUST be a `did:key`
+/// In a list set under didwebvh 1.0 or 1.1 the `id` of a witness MUST be a `did:key`
 /// identifier (e.g. `did:key:z6Mk...`), NOT a bare multibase key. To guarantee
 /// spec-compliant output regardless of how a caller constructs the value, the
 /// `id` is canonicalized to `did:key:` form on both serialization and
 /// deserialization (see the hand-written [`Serialize`]/[`Deserialize`] impls
 /// below). Use [`Witness::new`] to build one with the same canonicalization.
+///
+/// In a list set under didwebvh 2.0 (draft) the `id` is instead the
+/// hash of the witness's multikey (`Qm...`), which is kept as is.
 ///
 /// Canonicalization is a no-op for an already-`did:key:` id, so logs produced
 /// by spec-compliant implementations round-trip byte-for-byte and their
@@ -226,7 +277,8 @@ impl Witnesses {
 #[derive(Clone, Debug, Eq, Hash, PartialEq)]
 #[cfg_attr(feature = "arbitrary", derive(arbitrary::Arbitrary))]
 pub struct Witness {
-    /// `did:key` identifier of this witness node.
+    /// `did:key` identifier of this witness node, or the hash of its multikey
+    /// (didwebvh 2.0).
     pub id: Multibase,
 }
 
@@ -239,9 +291,10 @@ impl Display for Witness {
 /// Canonicalize a witness identifier to `did:key:` form.
 ///
 /// A bare multibase key (`z6Mk...`) gets the `did:key:` prefix prepended; an
-/// id that already starts with `did:key:` is returned unchanged.
+/// id that already starts with `did:key:`, or that is the hash of a multikey
+/// (`Qm...`, didwebvh 2.0), is returned unchanged.
 fn canonicalize_witness_id(id: &str) -> String {
-    if id.starts_with("did:key:") {
+    if id.starts_with("did:key:") || key_auth::is_key_hash(id) {
         id.to_string()
     } else {
         ["did:key:", id].concat()
@@ -250,7 +303,7 @@ fn canonicalize_witness_id(id: &str) -> String {
 
 impl Serialize for Witness {
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        // Always emit the spec-mandated `did:key:` form, even if `id` was
+        // Always emit the spec-mandated form, even if `id` was
         // constructed from a bare multibase key via a struct literal.
         let mut state = serializer.serialize_struct("Witness", 1)?;
         state.serialize_field("id", &self.as_did())?;
@@ -277,14 +330,43 @@ impl Witness {
     /// spec-mandated `did:key:` form.
     ///
     /// Accepts either a bare multibase key (`z6Mk...`, the `did:key:` prefix is
-    /// prepended) or a full `did:key:z6Mk...` identifier (kept as-is).
+    /// prepended), a full `did:key:z6Mk...` identifier (kept as-is), or the
+    /// hash of a multikey (`Qm...`, kept as-is).
     pub fn new(id: impl Into<String>) -> Self {
         Witness {
             id: Multibase::new(canonicalize_witness_id(&id.into())),
         }
     }
 
-    /// Returns the witness ID as a `did:key:` DID.
+    /// Is this witness identified by the hash of its multikey, as didwebvh
+    /// 2.0 requires, rather than by its `did:key`?
+    pub fn is_hashed(&self) -> bool {
+        key_auth::is_key_hash(self.id.as_str())
+    }
+
+    /// The hash of this witness's multikey: its didwebvh 2.0 `id`.
+    pub fn key_hash(&self) -> String {
+        if self.is_hashed() {
+            return self.id.as_str().to_string();
+        }
+        let did = self.as_did();
+        let multikey = did.strip_prefix("did:key:").unwrap_or(&did);
+        key_auth::key_hash(&key_auth::canonical_or_raw(multikey))
+    }
+
+    /// Does this witness's `id` name `multikey`, the key of a proof on a
+    /// didwebvh 1.1+ entry? A hash `id` must be the key's hash; a `did:key`
+    /// `id` (a list set under 1.0 or 1.1) must contain exactly that multikey.
+    pub(crate) fn names_key(&self, multikey: &str) -> bool {
+        if self.is_hashed() {
+            key_auth::key_hash(multikey) == self.id.as_str()
+        } else {
+            self.as_did().strip_prefix("did:key:") == Some(multikey)
+        }
+    }
+
+    /// Returns the witness ID as a `did:key:` DID. A hash `id` is returned
+    /// as is: the key cannot be worked out from it.
     ///
     /// Handles both formats: if the stored ID already starts with `did:key:`,
     /// it is returned as-is; otherwise the prefix is prepended.
@@ -292,7 +374,8 @@ impl Witness {
         canonicalize_witness_id(self.id.as_str())
     }
 
-    /// Returns the witness ID as its did:key verification method reference:
+    /// Returns the witness ID as its did:key verification method reference (not
+    /// meaningful for a hash `id`):
     /// `did:key:z6...#z6...`, or `did:key:u...#vm` for ML-DSA / SLH-DSA.
     pub fn as_did_key(&self) -> String {
         let did = self.as_did();
@@ -327,7 +410,8 @@ impl WitnessesBuilder {
         self
     }
 
-    /// Add a single witness by its key identifier.
+    /// Add a single witness by its key identifier: a key, or for didwebvh
+    /// 2.0 the hash of its multikey.
     ///
     /// The id is canonicalized to `did:key:` form (a bare multibase key gets
     /// the `did:key:` prefix prepended).

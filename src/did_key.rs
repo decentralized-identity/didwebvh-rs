@@ -33,29 +33,6 @@ pub(crate) fn vm_multikey(vm: &str) -> Result<&str, DIDWebVHError> {
         .unwrap_or(did))
 }
 
-/// Every string an update key or a hashed next key may hold for `multikey`.
-///
-/// A post-quantum key has two encodings: the base64url (`u`) one did:key now
-/// requires, and the base58btc (`z`) one this crate's update keys and
-/// `nextKeyHashes` used. Either names the same key, so either authorizes it.
-/// A classical key has one encoding. A string that does not decode is
-/// returned alone, to be compared as it is.
-pub(crate) fn key_string_forms(multikey: &str) -> Vec<String> {
-    match affinidi_encoding::decode_multikey_with_codec(multikey) {
-        Ok((codec, bytes))
-            if affinidi_encoding::did_key::uses_vm_fragment(
-                affinidi_encoding::Codec::from_u64(codec),
-            ) =>
-        {
-            vec![
-                affinidi_encoding::encode_multikey_canonical(codec, &bytes),
-                affinidi_encoding::encode_multikey(codec, &bytes),
-            ]
-        }
-        _ => vec![multikey.to_string()],
-    }
-}
-
 /// Generate a fresh `did:key` identifier and return `(did, secret)`.
 ///
 /// The returned `Secret.id` is set to the DID's verification method
@@ -83,6 +60,29 @@ pub fn generate_did_key(key_type: KeyType) -> Result<(String, Secret), DIDWebVHE
         ))),
         _ => generate_did_key_via_did_common(key_type),
     }
+}
+
+/// The did:key verification method (DID URL) for `multikey`, as this crate
+/// writes it: `did:key:<mk>#vm` for a base64url (ML-DSA) multikey, as
+/// [did-key-spec#78](https://github.com/w3c-ccg/did-key-spec/pull/78)
+/// specifies, otherwise `did:key:<mk>#<mk>`. did:webvh 1.1 and later
+/// accept no other form.
+pub fn did_key_verification_method(multikey: &str) -> String {
+    crate::key_auth::did_key_verification_method(multikey)
+}
+
+/// Generate a fresh `did:key` whose multikey is in the encoding its key
+/// type requires — base64url (`u…`) for ML-DSA, as the W3C Quantum-Resistant
+/// Cryptosuites draft and did:webvh v1.1 on require, base58btc (`z…`) otherwise
+/// — and return `(did, secret)` with `secret.id` set to the key's
+/// verification method (see [`did_key_verification_method`]).
+///
+/// The same as [`generate_did_key`], which now writes this encoding too.
+///
+/// The `nextKeyHashes` value for the key is
+/// `secret.get_public_multikey_hash()`.
+pub fn generate_did_key_canonical(key_type: KeyType) -> Result<(String, Secret), DIDWebVHError> {
+    generate_did_key(key_type)
 }
 
 /// Classical suites (Ed25519, X25519, P-256/384, secp256k1): delegate to

@@ -2,7 +2,8 @@
 //! types.
 //!
 //! The leaf types (`Version`, `Multibase`, `Witness`, `Witnesses`,
-//! `Parameters`, `Parameters1_0`, `Parameters1_0Pre`) derive `Arbitrary`
+//! `Parameters`, `Parameters1_0`, `Parameters1_0Pre`, `Parameters1_1`,
+//! `Parameters2_0`) derive `Arbitrary`
 //! directly. The `LogEntry*` types can't: they carry fields whose types live
 //! in foreign crates (`affinidi_time::Rfc3339Timestamp`, `serde_json::Value`,
 //! `affinidi_data_integrity::DataIntegrityProof`), so the orphan rule forbids
@@ -27,8 +28,12 @@
 use affinidi_data_integrity::{DataIntegrityProof, crypto_suites::CryptoSuite};
 use arbitrary::{Arbitrary, Unstructured};
 use serde_json::{Map, Number, Value};
+use std::sync::Arc;
 
-use crate::log_entry::{LogEntry, spec_1_0::LogEntry1_0, spec_1_0_pre::LogEntry1_0Pre};
+use crate::log_entry::{
+    LogEntry, spec_1_0::LogEntry1_0, spec_1_0_pre::LogEntry1_0Pre, spec_1_1::LogEntry1_1,
+    spec_2_0::LogEntry2_0,
+};
 
 /// Maximum nesting depth for a generated `state` JSON value.
 const JSON_MAX_DEPTH: u32 = 3;
@@ -165,12 +170,43 @@ impl<'a> Arbitrary<'a> for LogEntry1_0Pre {
     }
 }
 
+impl<'a> Arbitrary<'a> for LogEntry1_1 {
+    fn arbitrary(u: &mut Unstructured<'a>) -> arbitrary::Result<Self> {
+        Ok(LogEntry1_1 {
+            version_id: u.arbitrary()?,
+            version_time: arbitrary_datetime(u)?,
+            parameters: u.arbitrary()?,
+            state: arbitrary_json(u, JSON_MAX_DEPTH)?,
+            proof: arbitrary_proofs(u)?,
+        })
+    }
+}
+
+impl<'a> Arbitrary<'a> for LogEntry2_0 {
+    fn arbitrary(u: &mut Unstructured<'a>) -> arbitrary::Result<Self> {
+        Ok(LogEntry2_0 {
+            version_id: u.arbitrary()?,
+            version_time: arbitrary_datetime(u)?,
+            parameters: u.arbitrary()?,
+            state: if u.arbitrary()? {
+                Some(Arc::new(arbitrary_json(u, JSON_MAX_DEPTH)?))
+            } else {
+                None
+            },
+            proof: arbitrary_proofs(u)?,
+            inherited_state: None,
+            withheld: false,
+        })
+    }
+}
+
 impl<'a> Arbitrary<'a> for LogEntry {
     fn arbitrary(u: &mut Unstructured<'a>) -> arbitrary::Result<Self> {
-        Ok(if u.arbitrary()? {
-            LogEntry::Spec1_0(u.arbitrary()?)
-        } else {
-            LogEntry::Spec1_0Pre(u.arbitrary()?)
+        Ok(match u.int_in_range(0..=3u8)? {
+            0 => LogEntry::Spec1_0(u.arbitrary()?),
+            1 => LogEntry::Spec1_0Pre(u.arbitrary()?),
+            2 => LogEntry::Spec1_1(u.arbitrary()?),
+            _ => LogEntry::Spec2_0(u.arbitrary()?),
         })
     }
 }

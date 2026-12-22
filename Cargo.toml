@@ -1,6 +1,6 @@
 [package]
 name = "didwebvh-rs"
-version = "0.11.1"
+version = "0.12.0"
 description = "Implementation of the did:webvh method in Rust"
 repository = "https://github.com/decentralized-identity/didwebvh-rs"
 edition = "2024"
@@ -37,18 +37,20 @@ arbitrary = ["dep:arbitrary"]
 # Requires a nightly toolchain; keeping it off by default is what lets
 # `--all-targets` succeed on stable.
 nightly = []
-# The did:webvh v1.1 draft (decentralized-identity/didwebvh#324): reads and
-# writes `did:webvh:1.1`, which permits the post-quantum cryptosuites
-# mldsa44-jcs-2024 and mldsa65-jcs-2024. Experimental while v1.1 is a draft.
-# See README "Experimental PQC support".
-#
-# Runtime companion: `WitnessVerifyOptions::extra_allowed_suites` accepts a
-# witness cryptosuite the active version does not permit, without
-# rebuilding.
+# did:webvh v1.1 (DRAFT: decentralized-identity/didwebvh PR #324, unmerged):
+# the post-quantum cryptosuites and key types (ML-DSA). Reads and writes
+# `did:webvh:1.1` logs; without it, a log that declares `did:webvh:1.1` is
+# refused as unsupported. did:webvh 1.0 permits Ed25519 only, so 1.0 logs are
+# unaffected. See README "did:webvh v1.1".
 experimental-pqc = [
   "affinidi-data-integrity/post-quantum",
   "affinidi-secrets-resolver/post-quantum",
 ]
+# did:webvh v2.0 (DRAFT: the v2.0-alpha text plus the open decentralized-identity
+# /didwebvh PRs #316, #318, #319, #320, #321 and #329). Reads and writes
+# `did:webvh:2.0` logs. Includes `experimental-pqc`, so logs upgraded from v1.1
+# resolve too. See README "did:webvh v2.0".
+experimental-v2_0 = ["experimental-pqc"]
 
 [dependencies]
 # One generation only: `Signer` is re-exported and log entries carry
@@ -67,7 +69,9 @@ ahash = { version = "0.8", features = ["serde"] }
 arbitrary = { version = "1", features = ["derive"], optional = true }
 async-trait = "0.1"
 base58 = "0.2"
-reqwest = { version = "0.13", optional = true }
+# `gzip`: DID logs repeat themselves and shrink a lot. The size limits in
+# `ResolveOptions` apply to the decompressed bytes.
+reqwest = { version = "0.13", features = ["gzip"], optional = true }
 serde = { version = "1.0", features = ["derive", "rc"] }
 serde_json = "1.0"
 serde_json_canonicalizer = "0.4"
@@ -98,7 +102,7 @@ tokio = { version = "1", features = ["time"] }
 
 # reqwest's browser client reads a body in chunks only through
 # `Response::bytes_stream`, which needs its `stream` feature. The chunks are
-# what lets `max_response_bytes` stop an oversized download early.
+# what lets the size limits stop an oversized download early.
 [target.'cfg(all(target_arch = "wasm32", target_os = "unknown"))'.dependencies]
 futures-util = { version = "0.3", default-features = false, optional = true }
 reqwest = { version = "0.13", features = ["stream"], optional = true }
@@ -122,6 +126,8 @@ tracing-subscriber = { version = "0.3", features = [
   "valuable",
 ] }
 tempfile = "3.27.0"
+# Compresses mock responses; already in the tree through reqwest's `gzip`.
+flate2 = "1"
 
 [[example]]
 name = "resolve"

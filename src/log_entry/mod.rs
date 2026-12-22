@@ -3,23 +3,29 @@
  */
 use crate::{
     DIDWebVHError, Version,
-    log_entry::{spec_1_0::LogEntry1_0, spec_1_0_pre::LogEntry1_0Pre},
+    log_entry::{
+        spec_1_0::LogEntry1_0, spec_1_0_pre::LogEntry1_0Pre, spec_1_1::LogEntry1_1,
+        spec_2_0::LogEntry2_0,
+    },
     parameters::Parameters,
     witness::Witnesses,
 };
 use affinidi_data_integrity::{DataIntegrityProof, VerifyOptions, did_vm::ResolvedKey};
 use affinidi_time::Rfc3339Timestamp;
 use base58::ToBase58;
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize, de::Error as _};
 use serde_json::{Value, json};
 use serde_json_canonicalizer::to_string;
 use sha2::{Digest, Sha256};
-use std::{fs::OpenOptions, io::Write};
+use std::{fs::OpenOptions, io::Write, sync::Arc};
 use tracing::debug;
 
 pub mod read;
 pub mod spec_1_0;
 pub mod spec_1_0_pre;
+pub mod spec_1_1;
+pub mod spec_2_0;
+pub(crate) mod stored_proof;
 
 /// Encodes a SHA-256 digest as a multihash byte array.
 /// Multihash format: [hash_function_code, digest_length, ...digest_bytes]
@@ -34,7 +40,7 @@ pub(crate) fn encode_sha256_multihash(digest: &[u8]) -> Vec<u8> {
 
 /// Resolved Document MetaData
 /// Returned as resolved Document MetaData on a successful resolve
-#[derive(Clone, Debug, Default, Deserialize, Serialize)]
+#[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct MetaData {
     /// The `<version_number>-<hash>` identifier for this log entry.
@@ -59,6 +65,47 @@ pub struct MetaData {
     pub witness: Option<Witnesses>,
     /// Watcher endpoints configured for this DID.
     pub watchers: Option<Vec<String>>,
+    /// Whether the DID can still be updated: `false` once no key is
+    /// authorized to sign a later entry (v1.1 `nextKeyHashes: []`, v1.0
+    /// `updateKeys: []` without pre-rotation) or it is deactivated. The
+    /// did:webvh v1.1 draft has resolution metadata say a DID "can no longer
+    /// be updated" without naming the property; this crate writes
+    /// `"updatable": false`, and leaves it out while the DID is updatable.
+    #[serde(default = "updatable_default", skip_serializing_if = "is_true")]
+    pub updatable: bool,
+    /// The DID's v2.0 `heartbeat`, if set: how long after an entry the next
+    /// one must be published, as an ISO 8601 duration.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub heartbeat: Option<String>,
+}
+
+fn updatable_default() -> bool {
+    true
+}
+
+impl Default for MetaData {
+    fn default() -> Self {
+        MetaData {
+            version_id: String::new(),
+            version_number: 0,
+            version_time: String::new(),
+            created: String::new(),
+            updated: String::new(),
+            scid: String::new(),
+            portable: false,
+            deactivated: false,
+            witness: None,
+            watchers: None,
+            updatable: true,
+            heartbeat: None,
+        }
+    }
+}
+
+// serde's skip_serializing_if takes the field by reference.
+#[allow(clippy::trivially_copy_pass_by_ref)]
+fn is_true(value: &bool) -> bool {
+    *value
 }
 
 /// Extracts raw public key bytes from a data integrity proof.
@@ -72,7 +119,7 @@ pub trait PublicKey {
 /// `version`: `proofPurpose` must be `assertionMethod`, and the cryptosuite
 /// must be the one `version` binds to the witness key's type
 /// ([`crate::Version::suite_for_key`]: `eddsa-jcs-2022` for Ed25519; under
-/// `did:webvh:1.1` also `mldsa44-jcs-2024` / `mldsa65-jcs-2024` for ML-DSA-44
+/// `did:webvh:1.1` and later also `mldsa44-jcs-2024` / `mldsa65-jcs-2024` for ML-DSA-44
 /// / -65) — or a suite the caller opted into through [`WitnessVerifyOptions`],
 /// which still has to take the key's type. Returns an error mentioning the
 /// exact violation — the spec is unambiguous here, so silent acceptance would
@@ -97,6 +144,14 @@ pub(crate) fn enforce_witness_proof_shape(
     // allowed) and hand the bytes to a verifier they were not made for.
     let key = resolve_proof_key(proof)?;
     if version.suite_for_key(key.key_type) == Some(proof.cryptosuite) {
+        // Later versions: the did:key URL has the one form its key type
+        // takes, in the key type's one multikey encoding.
+        if version.is_v1_1_or_later() {
+            crate::key_auth::ProofKey::from_proof(proof)
+                .and_then(|k| k.require_canonical())
+                .and_then(|()| crate::key_auth::require_canonical_proof_value(proof))
+                .map_err(|e| DIDWebVHError::WitnessProofError(format!("witness proof: {e}")))?;
+        }
         return Ok(());
     }
     if !options.extra_allowed_suites.contains(&proof.cryptosuite) {
@@ -141,7 +196,7 @@ impl PublicKey for DataIntegrityProof {
 /// Each version of the DID gets a new log entry
 /// [Log Entries](https://identity.foundation/didwebvh/v1.0/#the-did-log-file)
 #[non_exhaustive]
-#[derive(Clone, Debug, Deserialize, Serialize)]
+#[derive(Clone, Debug, Serialize)]
 #[serde(untagged)]
 pub enum LogEntry {
     /// Official v1.0 specification
@@ -149,6 +204,24 @@ pub enum LogEntry {
 
     /// Interim 1.0 spec where nulls were used instead of empty arrays and objects
     Spec1_0Pre(LogEntry1_0Pre),
+
+    /// did:webvh v1.1 (draft). Only produced with the `experimental-pqc`
+    /// feature: without it `did:webvh:1.1` does not parse.
+    Spec1_1(LogEntry1_1),
+
+    /// did:webvh v2.0 (draft). Only produced with the `experimental-v2_0`
+    /// feature: without it `did:webvh:2.0` does not parse.
+    Spec2_0(LogEntry2_0),
+}
+
+/// Reads an entry under its own `parameters.method`, or as did:webvh v1.0 if
+/// it has none. An entry that inherits a later version from the entry before
+/// it needs [`LogEntry::deserialize_string`], which takes that version.
+impl<'de> Deserialize<'de> for LogEntry {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let values = Value::deserialize(deserializer)?;
+        LogEntry::from_value(values, None).map_err(D::Error::custom)
+    }
 }
 
 /// Common accessors shared by all log entry versions.
@@ -182,10 +255,15 @@ pub trait LogEntryMethods {
 
     /// Get the raw DID Document state
     /// Does NOT include implied services
+    ///
+    /// For a did:webvh v2.0 entry published without `state`, this is the
+    /// document still active from an earlier entry, or `null` if that has not
+    /// been worked out (see [`LogEntry::inherit_state`]).
     fn get_state(&self) -> &Value;
 
     /// Returns a full DID Document including implied services
-    /// (`#files` / `#whois`).
+    /// (`#files` / `#whois`). did:webvh v2.0 entries have none, so theirs is
+    /// the document as published.
     ///
     /// This builds a fresh `Value` by cloning `state` and appending any
     /// missing implicit services — the LogEntry itself is **not** mutated.
@@ -234,7 +312,10 @@ pub fn parse_version_id_fields(version_id: &str) -> Result<(u32, String), DIDWeb
 /// The struct must have fields: `version_id`, `version_time`, `parameters`, `state`, `proof`.
 /// The parameters type must implement `Into<Parameters>` and `Clone`.
 macro_rules! impl_log_entry_common {
-    ($type:ty) => {
+    ($type:ty, $version:expr) => {
+        impl_log_entry_common!($type, $version, |entry| &entry.state);
+    };
+    ($type:ty, $version:expr, |$entry:ident| $state:expr) => {
         impl $type {
             /// Calculates a Log Entry hash
             pub fn generate_log_entry_hash(&self) -> Result<String, DIDWebVHError> {
@@ -257,7 +338,7 @@ macro_rules! impl_log_entry_common {
                 options: &crate::witness::WitnessVerifyOptions,
             ) -> Result<bool, DIDWebVHError> {
                 use crate::log_entry::PublicKey;
-                let version = options.version_of(&self.version_id, crate::Version::V1_0);
+                let version = options.version_of(&self.version_id, $version);
                 crate::log_entry::enforce_witness_proof_shape(witness_proof, version, options)?;
                 witness_proof
                     .verify_with_public_key(
@@ -324,19 +405,25 @@ macro_rules! impl_log_entry_common {
             }
 
             fn get_state(&self) -> &serde_json::Value {
-                &self.state
+                let $entry = self;
+                $state
             }
 
             fn get_did_document(&self) -> Result<serde_json::Value, DIDWebVHError> {
-                let services = self.state.get("service");
-                let mut new_state = self.state.clone();
-                if let Some(id) = self.state.get("id")
+                let state = crate::log_entry::LogEntryMethods::get_state(self);
+                if let Some(id) = state.get("id")
                     && let Some(id) = id.as_str()
                 {
-                    crate::resolve::implicit::update_implicit_services(
-                        services, &mut new_state, id,
-                    )?;
-                    Ok(new_state)
+                    let mut document = state.clone();
+                    let version: crate::Version = $version;
+                    if version.has_implicit_services() {
+                        crate::resolve::implicit::update_implicit_services(
+                            state.get("service"),
+                            &mut document,
+                            id,
+                        )?;
+                    }
+                    Ok(document)
                 } else {
                     Err(DIDWebVHError::ValidationError(
                         "DID Document is missing 'id' field or it's not a string".to_string(),
@@ -364,20 +451,35 @@ impl LogEntry {
         let values: Value = serde_json::from_str(input).map_err(|e| {
             DIDWebVHError::LogEntryError(format!("Couldn't deserialize LogEntry. Reason: {e}"))
         })?;
+        Self::from_value(values, version)
+    }
 
-        // Step 2: Detect method version
-        // didwebvh: a `method` value the resolver does not support MUST
-        // terminate resolution — never silently downgraded or defaulted.
+    /// [`Self::deserialize_string`] for JSON that is already parsed.
+    pub(crate) fn from_value(
+        values: Value,
+        version: Option<Version>,
+    ) -> Result<LogEntry, DIDWebVHError> {
+        // Step 2: Detect method version.
+        //
+        // An entry that sets `method` is processed under that version; one
+        // that omits it inherits the previous entry's (`version`). A `method`
+        // this build does not recognise is an error, never a silent fallback:
+        // "unrecognised values are rejected and never silently downgraded"
+        // (didwebvh §Verification examples). Falling back would also let a
+        // build without `experimental-pqc` process a `did:webvh:1.1` entry
+        // under the 1.0 rules.
         let version = match values.get("parameters").and_then(|p| p.get("method")) {
-            Some(method) => {
-                let method = method.as_str().ok_or_else(|| {
-                    DIDWebVHError::LogEntryError("parameters.method must be a string".to_string())
-                })?;
-                Version::try_from(method).map_err(|_| {
-                    DIDWebVHError::LogEntryError(format!("Unsupported didwebvh method ({method})"))
-                })?
-            }
             None => version.unwrap_or_default(),
+            Some(Value::String(method)) => Version::try_from(method.as_str()).map_err(|e| {
+                DIDWebVHError::LogEntryError(format!(
+                    "Unsupported parameters.method ({method}): {e}"
+                ))
+            })?,
+            Some(other) => {
+                return Err(DIDWebVHError::LogEntryError(format!(
+                    "parameters.method must be a string, got {other}"
+                )));
+            }
         };
 
         // Step 3: Deserialize using the LogEntry method version
@@ -434,32 +536,48 @@ impl LogEntry {
                     ))
                 }
             }
-            // v1.1 log entries have the v1.0 shape; what differs is the
-            // processing rules, which follow the active `method`.
-            Version::V1_1 => Ok(LogEntry::Spec1_0(
-                serde_json::from_value::<LogEntry1_0>(values).map_err(|e| {
-                    DIDWebVHError::LogEntryError(format!("Failed to parse LogEntry: {e}"))
-                })?,
-            )),
+            Version::V1_1 | Version::V2_0 => Self::from_value_v1_1_or_later(values, version),
             _ => Err(DIDWebVHError::LogEntryError(format!(
                 "Version ({version}) is not supported!"
             ))),
         }
     }
 
+    /// Reads a v1.1 or v2.0 entry. A v2.0 entry must not include
+    /// `updateKeys`: its parameter type has no such field, so without this
+    /// check serde would silently drop it.
+    fn from_value_v1_1_or_later(
+        values: Value,
+        version: Version,
+    ) -> Result<LogEntry, DIDWebVHError> {
+        version.ensure_supported()?;
+        if version == Version::V1_1 {
+            return serde_json::from_value(values)
+                .map(LogEntry::Spec1_1)
+                .map_err(|e| {
+                    DIDWebVHError::LogEntryError(format!("Failed to parse LogEntry: {e}"))
+                });
+        }
+        if values
+            .get("parameters")
+            .is_some_and(|p| p.get("updateKeys").is_some())
+        {
+            return Err(DIDWebVHError::LogEntryError(format!(
+                "updateKeys must not appear in a {version} log entry"
+            )));
+        }
+        serde_json::from_value(values)
+            .map(LogEntry::Spec2_0)
+            .map_err(|e| DIDWebVHError::LogEntryError(format!("Failed to parse LogEntry: {e}")))
+    }
+
     /// Get the WebVH Specification version for this LogEntry
     pub fn get_webvh_version(&self) -> Version {
         match self {
-            // The entry's own `method`, when it states one. An entry that
-            // states none inherits the active method, which only the
-            // validated parameters know (`LogEntryState::validated_parameters`).
-            LogEntry::Spec1_0(entry) => entry
-                .parameters
-                .method
-                .as_deref()
-                .and_then(|m| Version::try_from(m).ok())
-                .unwrap_or(Version::V1_0),
+            LogEntry::Spec1_0(_) => Version::V1_0,
             LogEntry::Spec1_0Pre(_) => Version::V1_0Pre,
+            LogEntry::Spec1_1(_) => Version::V1_1,
+            LogEntry::Spec2_0(_) => Version::V2_0,
         }
     }
 
@@ -469,7 +587,7 @@ impl LogEntry {
         version: Version,
     ) -> Result<LogEntry, DIDWebVHError> {
         match version {
-            Version::V1_0 | Version::V1_1 => serde_json::from_str::<LogEntry1_0>(input)
+            Version::V1_0 => serde_json::from_str::<LogEntry1_0>(input)
                 .map(LogEntry::Spec1_0)
                 .map_err(|e| {
                     DIDWebVHError::LogEntryError(format!("Failed to parse LogEntry: {e}"))
@@ -479,6 +597,12 @@ impl LogEntry {
                 .map_err(|e| {
                     DIDWebVHError::LogEntryError(format!("Failed to parse LogEntry: {e}"))
                 }),
+            Version::V1_1 | Version::V2_0 => {
+                let values: Value = serde_json::from_str(input).map_err(|e| {
+                    DIDWebVHError::LogEntryError(format!("Failed to parse LogEntry: {e}"))
+                })?;
+                Self::from_value_v1_1_or_later(values, version)
+            }
         }
     }
 
@@ -571,10 +695,7 @@ impl LogEntry {
 
     /// Splits the version number and the version hash for a DID versionId
     pub fn get_version_id_fields(&self) -> Result<(u32, String), DIDWebVHError> {
-        match self {
-            LogEntry::Spec1_0(log_entry) => parse_version_id_fields(&log_entry.version_id),
-            LogEntry::Spec1_0Pre(log_entry) => parse_version_id_fields(&log_entry.version_id),
-        }
+        parse_version_id_fields(self.get_version_id())
     }
 
     /// Splits the version number and the version hash for a DID versionId
@@ -591,97 +712,144 @@ impl LogEntry {
         webvh_version: Version,
     ) -> Result<LogEntry, DIDWebVHError> {
         match webvh_version {
-            // v1.1 entries have the v1.0 shape.
-            Version::V1_0 | Version::V1_1 => {
-                LogEntry1_0::create(version_id, version_time, parameters, state)
-            }
+            Version::V1_0 => LogEntry1_0::create(version_id, version_time, parameters, state),
             Version::V1_0Pre => Err(DIDWebVHError::LogEntryError(
                 "WebVH Version must be 1.0 or higher".to_string(),
             )),
+            Version::V1_1 => {
+                webvh_version.ensure_supported()?;
+                LogEntry1_1::create(version_id, version_time, parameters, state)
+            }
+            Version::V2_0 => {
+                webvh_version.ensure_supported()?;
+                LogEntry2_0::create(version_id, version_time, parameters, state)
+            }
         }
     }
+
+    /// The DID document this entry itself publishes, or `None` for a v2.0
+    /// entry with no `state`. See [`LogEntryMethods::get_state`] for the
+    /// document active at the entry.
+    pub fn published_state(&self) -> Option<&Value> {
+        match self {
+            LogEntry::Spec2_0(entry) => entry.state.as_deref(),
+            _ => Some(self.get_state()),
+        }
+    }
+
+    /// Carries the DID document active at `previous` into this entry, if it
+    /// is a did:webvh v2.0 entry published without `state`. Nothing changes
+    /// for any other entry.
+    ///
+    /// Validating a log through [`crate::DIDWebVHState`] does this. Call it
+    /// when verifying entries one at a time with
+    /// [`verify_log_entry`](Self::verify_log_entry), before an entry is used
+    /// as the previous one.
+    pub fn inherit_state(&mut self, previous: &LogEntry) {
+        if let LogEntry::Spec2_0(entry) = self {
+            entry.inherited_state = match (&entry.state, previous) {
+                (None, LogEntry::Spec2_0(previous)) => previous.active_state().cloned(),
+                (None, _) => Some(Arc::new(previous.get_state().clone())),
+                (Some(_), _) => None,
+            };
+        }
+    }
+
+    /// Leaves `state` out of a new v2.0 entry when it repeats the document
+    /// already active at `previous`. An entry that starts v2.0 keeps it.
+    pub(crate) fn omit_unchanged_state(&mut self, previous: &LogEntry) {
+        if let (LogEntry::Spec2_0(entry), LogEntry::Spec2_0(before)) = (&mut *self, previous)
+            && let Some(active) = before.active_state()
+            && entry.state.as_ref() == Some(active)
+        {
+            entry.state = None;
+            entry.inherited_state = Some(active.clone());
+        }
+    }
+
+    /// Does this entry stand for a DID whose `heartbeat` was missed?
+    ///
+    /// Resolving the current document of such a DID is not an error: the
+    /// metadata says `deactivated`, and the entry returned with it is the
+    /// last one published in time, with its document removed.
+    /// `get_state()` is then `null` and `get_did_document()` returns
+    /// [`DIDWebVHError::DeactivatedError`].
+    pub fn is_withheld(&self) -> bool {
+        matches!(self, LogEntry::Spec2_0(entry) if entry.withheld)
+    }
+
+    /// This entry without its document. See [`Self::is_withheld`].
+    pub(crate) fn withhold(&self) -> LogEntry {
+        let mut entry = self.clone();
+        if let LogEntry::Spec2_0(entry) = &mut entry {
+            entry.state = None;
+            entry.inherited_state = None;
+            entry.withheld = true;
+        }
+        entry
+    }
+}
+
+/// Runs `$body` with `$entry` bound to whichever version's entry `$self` is.
+macro_rules! each_version {
+    ($self:expr, $entry:ident => $body:expr) => {
+        match $self {
+            LogEntry::Spec1_0($entry) => $body,
+            LogEntry::Spec1_0Pre($entry) => $body,
+            LogEntry::Spec1_1($entry) => $body,
+            LogEntry::Spec2_0($entry) => $body,
+        }
+    };
 }
 
 impl LogEntryMethods for LogEntry {
     fn get_version_time_string(&self) -> String {
-        match self {
-            LogEntry::Spec1_0(log_entry) => log_entry.get_version_time_string(),
-            LogEntry::Spec1_0Pre(log_entry) => log_entry.get_version_time_string(),
-        }
+        each_version!(self, e => e.get_version_time_string())
     }
 
     fn get_version_id(&self) -> &str {
-        match self {
-            LogEntry::Spec1_0(log_entry) => log_entry.get_version_id(),
-            LogEntry::Spec1_0Pre(log_entry) => log_entry.get_version_id(),
-        }
+        each_version!(self, e => e.get_version_id())
     }
 
     fn set_version_id(&mut self, version_id: &str) {
-        match self {
-            LogEntry::Spec1_0(log_entry) => {
-                log_entry.set_version_id(version_id);
-            }
-            LogEntry::Spec1_0Pre(log_entry) => {
-                log_entry.set_version_id(version_id);
-            }
-        }
+        each_version!(self, e => e.set_version_id(version_id));
     }
 
     fn get_parameters(&self) -> Parameters {
-        match self {
-            LogEntry::Spec1_0(log_entry) => log_entry.get_parameters(),
-            LogEntry::Spec1_0Pre(log_entry) => log_entry.get_parameters(),
-        }
+        each_version!(self, e => e.get_parameters())
     }
 
     fn add_proof(&mut self, proof: DataIntegrityProof) {
-        match self {
-            LogEntry::Spec1_0(log_entry) => log_entry.add_proof(proof),
-            LogEntry::Spec1_0Pre(log_entry) => log_entry.add_proof(proof),
-        }
+        each_version!(self, e => e.add_proof(proof));
     }
 
     fn get_proofs(&self) -> &[DataIntegrityProof] {
-        match self {
-            LogEntry::Spec1_0(log_entry) => log_entry.get_proofs(),
-            LogEntry::Spec1_0Pre(log_entry) => log_entry.get_proofs(),
-        }
+        each_version!(self, e => e.get_proofs())
     }
 
     fn clear_proofs(&mut self) {
-        match self {
-            LogEntry::Spec1_0(log_entry) => log_entry.clear_proofs(),
-            LogEntry::Spec1_0Pre(log_entry) => log_entry.clear_proofs(),
-        }
+        each_version!(self, e => e.clear_proofs());
     }
 
     fn get_scid(&self) -> Option<&str> {
-        match self {
-            LogEntry::Spec1_0(log_entry) => log_entry.get_scid(),
-            LogEntry::Spec1_0Pre(log_entry) => log_entry.get_scid(),
-        }
+        each_version!(self, e => e.get_scid())
     }
 
     fn get_version_time(&self) -> std::time::SystemTime {
-        match self {
-            LogEntry::Spec1_0(log_entry) => log_entry.get_version_time(),
-            LogEntry::Spec1_0Pre(log_entry) => log_entry.get_version_time(),
-        }
+        each_version!(self, e => e.get_version_time())
     }
 
     fn get_state(&self) -> &Value {
-        match self {
-            LogEntry::Spec1_0(log_entry) => log_entry.get_state(),
-            LogEntry::Spec1_0Pre(log_entry) => log_entry.get_state(),
-        }
+        each_version!(self, e => e.get_state())
     }
 
     fn get_did_document(&self) -> Result<Value, DIDWebVHError> {
-        match self {
-            LogEntry::Spec1_0(log_entry) => log_entry.get_did_document(),
-            LogEntry::Spec1_0Pre(log_entry) => log_entry.get_did_document(),
+        if self.is_withheld() {
+            return Err(DIDWebVHError::DeactivatedError(
+                "the DID's heartbeat was missed, so it has no current DID document".to_string(),
+            ));
         }
+        each_version!(self, e => e.get_did_document())
     }
 }
 
@@ -716,6 +884,8 @@ mod tests {
             deactivated: false,
             witness: None,
             watchers: None,
+            updatable: true,
+            heartbeat: None,
         };
         let v = serde_json::to_value(&meta).unwrap();
         assert_eq!(v.get("versionNumber"), Some(&serde_json::json!(42)));

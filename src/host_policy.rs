@@ -6,9 +6,11 @@
 //! feature) limits that choice. The default, [`HostPolicy::PublicOnly`], is
 //! enforced in three layers:
 //!
-//! 1. **Address literals.** A DID whose host is an IP address is always
-//!    rejected, whatever the policy: did:webvh requires a domain name
-//!    (`WebVHURL::parse_did_url`).
+//! 1. **Address literals.** A DID whose host is an IP address is rejected
+//!    whatever the policy (`WebVHURL::parse_did_url`), because did:webvh
+//!    requires a domain name. did:webvh v2.0 allows an IP address: in builds
+//!    with `experimental-v2_0`, one that is not public is refused before any
+//!    network I/O.
 //! 2. **Names.** Special-use and non-public names (`localhost`,
 //!    `*.localhost`, `*.local`, `*.internal`, `home.arpa`, and single-label
 //!    names) are rejected before any network I/O.
@@ -29,15 +31,17 @@ use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
 /// Which hosts network resolution may contact.
 ///
-/// IP-address hosts are rejected by did:webvh parsing under every policy.
+/// An IP address in place of a domain name is rejected by did:webvh parsing
+/// under every policy, except in builds with `experimental-v2_0` (did:webvh
+/// v2.0 allows public addresses): there the policy applies to the address.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 #[non_exhaustive]
 pub enum HostPolicy {
     /// Contact public hosts only. The default.
     ///
     /// Refused before any request is made: `localhost`, `*.localhost`,
-    /// `*.local`, `*.internal`, `home.arpa` / `*.home.arpa`, and single-label
-    /// names.
+    /// `*.local`, `*.internal`, `home.arpa` / `*.home.arpa`, single-label
+    /// names, and any IP address that is not public (as listed below).
     ///
     /// Refused at connect time by the native HTTP client this crate builds: a
     /// name for which any resolved address is loopback, unspecified,
@@ -561,11 +565,16 @@ mod tests {
             "https://printer.local/.well-known/did.jsonl"
         );
 
-        // IP literals are refused at parse time under every policy.
+        // IP literals are refused under the default policy: at parse time, or
+        // (did:webvh v2.0) because the address is not public.
         for did in [
             "did:webvh:QmS:127.0.0.1",
-            "did:webvh:QmS:2130706433",
             "did:webvh:QmS:169.254.169.254%3A80",
+        ] {
+            assert!(fetch(did, HostPolicy::PublicOnly).is_err(), "{did}");
+        }
+        for did in [
+            "did:webvh:QmS:2130706433",
             "did:web:127.0.0.1%3A9099",
             "did:web:localhost",
         ] {

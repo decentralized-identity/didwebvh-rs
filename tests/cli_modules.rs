@@ -280,4 +280,150 @@ mod cli_tests {
         // Should be able to find the key by public key
         assert!(update_secrets.find_by_public_key(&pk).is_some());
     }
+
+    // ─────────── did:webvh v1.1 and v2.0 ───────────
+
+    /// A preconfigured v1.1 create: ML-DSA-65 + Ed25519 update keys, an
+    /// ML-DSA-44 next key. No version is given: the ML-DSA key needs v1.1. The
+    /// next key's secret is found by the hash the log commits to.
+    #[cfg(feature = "experimental-pqc")]
+    #[tokio::test]
+    async fn create_v1_1_did_preconfigured() {
+        use didwebvh_rs::prelude::{KeyType, generate_did_key_canonical};
+
+        let (_, pq) = generate_did_key_canonical(KeyType::MlDsa65).unwrap();
+        let (_, ed) = generate_did_key_canonical(KeyType::Ed25519).unwrap();
+        let (_, next) = generate_did_key_canonical(KeyType::MlDsa44).unwrap();
+        let update_keys = json!([
+            pq.get_public_multikey().unwrap(),
+            ed.get_public_multikey().unwrap()
+        ]);
+        let next_hash = next.get_public_multikey_hash().unwrap();
+
+        let config = InteractiveCreateConfig::builder()
+            .address("https://example.com/v11/")
+            .authorization_keys(vec![pq, ed])
+            .verification_method(VerificationMethodInput {
+                id: Some("{DID}#key-0".to_string()),
+                secret: generate_signing_key(),
+                relationships: vec![VerificationRelationship::Authentication],
+            })
+            .no_services()
+            .no_controller()
+            .also_known_as(vec![])
+            .portable(false)
+            .next_key(next)
+            .no_witnesses()
+            .no_watchers()
+            .no_ttl()
+            .also_known_as_web(false)
+            .also_known_as_scid(false)
+            .build();
+
+        let result = didwebvh_rs::cli_create::interactive_create_did(config)
+            .await
+            .expect("v1.1 create");
+        let entry = serde_json::to_value(result.log_entry()).unwrap();
+        assert_eq!(entry["parameters"]["method"], "did:webvh:1.1");
+        assert_eq!(entry["parameters"]["updateKeys"], update_keys);
+        assert_eq!(entry["parameters"]["nextKeyHashes"], json!([next_hash]));
+        assert_eq!(entry["proof"][0]["cryptosuite"], "mldsa65-jcs-2024");
+
+        let mut secrets = UpdateSecrets::default();
+        for k in result.next_key_secrets() {
+            secrets.add_key(k).unwrap();
+        }
+        let found = secrets
+            .find_by_hash(&next_hash)
+            .expect("found by v1.1 hash");
+        let mk = found.get_public_multikey().unwrap();
+        assert!(mk.starts_with("ukC"));
+        // did-key-spec#78: an ML-DSA did:key uses the fixed fragment `vm`.
+        assert_eq!(found.id, format!("did:key:{mk}#vm"));
+    }
+
+    /// A v2.0 DID cannot be created without a next key.
+    #[cfg(feature = "experimental-v2_0")]
+    #[tokio::test]
+    async fn create_v2_0_did_requires_next_keys() {
+        use didwebvh_rs::Version;
+        let config = InteractiveCreateConfig::builder()
+            .method(Version::V2_0)
+            .address("https://example.com/")
+            .authorization_key(generate_signing_key())
+            .verification_method(VerificationMethodInput {
+                id: None,
+                secret: generate_signing_key(),
+                relationships: vec![VerificationRelationship::Authentication],
+            })
+            .no_services()
+            .no_controller()
+            .also_known_as(vec![])
+            .portable(false)
+            .no_next_keys()
+            .no_witnesses()
+            .no_watchers()
+            .no_ttl()
+            .also_known_as_web(false)
+            .also_known_as_scid(false)
+            .build();
+        let err = didwebvh_rs::cli_create::interactive_create_did(config)
+            .await
+            .expect_err("no next keys");
+        assert!(err.to_string().contains("next key"), "{err}");
+    }
+
+    /// A preconfigured v2.0 create, with a heartbeat and `did:key` witnesses:
+    /// the log names the witnesses by hash, and `witness_secrets` may stay
+    /// keyed by DID.
+    #[cfg(feature = "experimental-v2_0")]
+    #[tokio::test]
+    async fn create_v2_0_did_preconfigured() {
+        use didwebvh_rs::{
+            Version,
+            prelude::{KeyType, generate_did_key_canonical},
+            witness::{Witness, Witnesses},
+        };
+
+        let (_, next) = generate_did_key_canonical(KeyType::MlDsa44).unwrap();
+        let (witness_did, witness) = generate_did_key_canonical(KeyType::Ed25519).unwrap();
+        let witness_hash = witness.get_public_multikey_hash().unwrap();
+        let config = InteractiveCreateConfig::builder()
+            .method(Version::V2_0)
+            .address("https://example.com/v20/")
+            .authorization_key(generate_signing_key())
+            .verification_method(VerificationMethodInput {
+                id: None,
+                secret: generate_signing_key(),
+                relationships: vec![VerificationRelationship::Authentication],
+            })
+            .no_services()
+            .no_controller()
+            .also_known_as(vec![])
+            .portable(false)
+            .next_key(next)
+            .witnesses(Witnesses::Value {
+                threshold: 1,
+                witnesses: vec![Witness::new(&witness_did)],
+            })
+            .witness_secret(witness_did, witness)
+            .no_watchers()
+            .no_ttl()
+            .heartbeat("P30D")
+            .also_known_as_web(false)
+            .also_known_as_scid(false)
+            .build();
+
+        let result = didwebvh_rs::cli_create::interactive_create_did(config)
+            .await
+            .expect("v2.0 create");
+        let entry = serde_json::to_value(result.log_entry()).unwrap();
+        assert_eq!(entry["parameters"]["method"], "did:webvh:2.0");
+        assert_eq!(entry["parameters"]["heartbeat"], "P30D");
+        assert_eq!(
+            entry["parameters"]["witness"]["witnesses"],
+            json!([{"id": witness_hash}])
+        );
+        assert_eq!(result.witness_proofs().get_total_count(), 1);
+    }
 }

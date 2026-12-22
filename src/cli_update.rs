@@ -34,13 +34,12 @@
  */
 
 use crate::{
-    DIDWebVHError, DIDWebVHState, KeyType, Multibase, Secret, ValidationReport,
+    DIDWebVHError, DIDWebVHState, Multibase, Secret, Signer, ValidationReport, Version,
     cli_common::{
-        map_io, map_key_err, prompt_confirm, prompt_edit_document, prompt_keys,
-        prompt_next_key_hashes, prompt_witnesses,
+        generate_signing_key, map_io, map_key_err, prompt_confirm, prompt_edit_document,
+        prompt_heartbeat, prompt_keys, prompt_next_key_hashes, prompt_witnesses, public_multikey,
     },
     create::sign_witness_proofs,
-    did_key::generate_did_key,
     log_entry::LogEntry,
     log_entry_state::LogEntryState,
     parameters::Parameters,
@@ -74,6 +73,11 @@ pub enum UpdateOperation {
     Migrate,
     /// Permanently deactivate (revoke) the DID.
     Revoke,
+    /// Upgrade the DID to a later did:webvh version: v1.1 (draft; feature
+    /// `experimental-pqc`) or v2.0 (draft; feature `experimental-v2_0`). The
+    /// SCID is kept. Coming from v1.0, `updateKeys` is dropped and the next
+    /// keys committed in the upgrading entry authorize later updates.
+    Upgrade(Version),
 }
 
 /// Secrets needed for DID update operations.
@@ -116,11 +120,25 @@ pub struct UpdateSecrets {
 
 impl UpdateSecrets {
     /// Add an authorization key secret.
+    ///
+    /// The key is indexed under both its base58btc multikey (did:webvh v1.0)
+    /// and its canonical multikey (later versions: base64url for ML-DSA). For Ed25519
+    /// the two are the same.
     pub fn add_key(&mut self, secret: &Secret) -> Result<(), DIDWebVHError> {
         let hash = secret.get_public_keymultibase_hash().map_err(map_key_err)?;
         let public = secret.get_public_keymultibase().map_err(map_key_err)?;
         self.keys_hash.insert(hash.clone(), secret.clone());
-        self.key_map.insert(public, hash);
+        self.key_map.insert(public, hash.clone());
+
+        let canonical_hash = secret.get_public_multikey_hash().map_err(map_key_err)?;
+        let canonical = secret.get_public_multikey().map_err(map_key_err)?;
+        if canonical_hash != hash {
+            // The signer from v1.1 on: its id names the canonical multikey.
+            let mut v1_1_secret = secret.clone();
+            v1_1_secret.id = crate::did_key::did_key_verification_method(&canonical);
+            self.keys_hash.insert(canonical_hash.clone(), v1_1_secret);
+            self.key_map.insert(canonical, canonical_hash);
+        }
         Ok(())
     }
 
@@ -414,7 +432,7 @@ pub async fn interactive_update_did(
     // ── Step 3: Select operation ──
     let operation = match config.operation {
         Some(op) => op,
-        None => prompt_operation()?,
+        None => prompt_operation(last_entry.validated_parameters.method.unwrap_or_default())?,
     };
 
     // ── Step 4: Execute operation ──
@@ -427,6 +445,9 @@ pub async fn interactive_update_did(
         }
         UpdateOperation::Revoke => {
             do_revoke(&mut webvh_state, &secrets).await?;
+        }
+        UpdateOperation::Upgrade(version) => {
+            do_upgrade(&mut webvh_state, &mut secrets, version).await?;
         }
     }
 
@@ -504,6 +525,25 @@ async fn do_modify(
         }
     };
 
+    if commits_to_keys(previous) {
+        let new_params = prompt_update_parameters_committed(previous, secrets)?;
+        let signers = select_committed_signers(&previous.validated_parameters, secrets)?;
+        let signer_refs: Vec<&dyn Signer> = signers.iter().map(|k| k as &dyn Signer).collect();
+        let log_entry = webvh_state
+            .create_log_entry_with_signers(None, &new_state, &new_params, &signer_refs)
+            .await?;
+        println!(
+            "\n{}\n{}",
+            style("New Log Entry:").color256(69),
+            style(serde_json::to_string_pretty(&log_entry.log_entry).unwrap()).color256(34)
+        );
+        if !prompt_confirm("Accept this updated LogEntry?", true)? {
+            webvh_state.remove_last_log_entry();
+            return Err(DIDWebVHError::DIDError("Changes rejected".to_string()));
+        }
+        return Ok(());
+    }
+
     // Update parameters
     let new_params = prompt_update_parameters(previous, secrets)?;
 
@@ -511,26 +551,12 @@ async fn do_modify(
     // A deactivated DID has an empty `update_keys` set, and the authorization-key
     // prompt allows deselecting every key — both leave `active_update_keys`
     // empty. Indexing `[0]` here used to panic instead of erroring.
-    let active_key = new_params
-        .active_update_keys
-        .first()
-        .ok_or_else(|| {
-            DIDWebVHError::DIDError(
-                "No active update keys are available to sign this update. A deactivated DID \
-                 cannot be updated, and at least one authorization key must be selected."
-                    .to_string(),
-            )
-        })?
-        .clone();
-
-    let signing_key = secrets
-        .find_by_public_key(active_key.as_str())
-        .ok_or_else(|| {
-            DIDWebVHError::DIDError(format!(
-                "No signing key found for active update key: {active_key}"
-            ))
-        })?
-        .clone();
+    let signing_key = update_key_signer(
+        &new_params.active_update_keys,
+        &previous.validated_parameters,
+        secrets,
+    )?
+    .clone();
 
     let log_entry = webvh_state
         .create_log_entry(None, &new_state, &new_params, &signing_key)
@@ -653,32 +679,26 @@ async fn do_migrate(
     }
 
     // Create new LogEntry
+    if commits_to_keys(last_entry) {
+        let signers = select_committed_signers(&last_entry.validated_parameters, secrets)?;
+        let signer_refs: Vec<&dyn Signer> = signers.iter().map(|k| k as &dyn Signer).collect();
+        webvh_state
+            .create_log_entry_with_signers(None, &new_did_doc, &Parameters::default(), &signer_refs)
+            .await?;
+        return Ok(());
+    }
     let mut new_params = Parameters::default();
     prompt_update_authorization_keys(&last_entry.validated_parameters, &mut new_params, secrets)?;
 
     // A deactivated DID has an empty `update_keys` set, and the authorization-key
     // prompt allows deselecting every key — both leave `active_update_keys`
     // empty. Indexing `[0]` here used to panic instead of erroring.
-    let active_key = new_params
-        .active_update_keys
-        .first()
-        .ok_or_else(|| {
-            DIDWebVHError::DIDError(
-                "No active update keys are available to sign this update. A deactivated DID \
-                 cannot be updated, and at least one authorization key must be selected."
-                    .to_string(),
-            )
-        })?
-        .clone();
-
-    let signing_key = secrets
-        .find_by_public_key(active_key.as_str())
-        .ok_or_else(|| {
-            DIDWebVHError::DIDError(format!(
-                "No signing key found for active update key: {active_key}"
-            ))
-        })?
-        .clone();
+    let signing_key = update_key_signer(
+        &new_params.active_update_keys,
+        &last_entry.validated_parameters,
+        secrets,
+    )?
+    .clone();
 
     webvh_state
         .create_log_entry(None, &new_did_doc, &new_params, &signing_key)
@@ -723,6 +743,20 @@ async fn do_revoke(
         return Err(DIDWebVHError::DIDError(
             "Deactivation cancelled".to_string(),
         ));
+    }
+
+    // did:webvh v2.0: a single entry, `nextKeyHashes: []`.
+    if commits_to_keys(last_entry) {
+        let signers = select_committed_signers(&last_entry.validated_parameters, secrets)?;
+        let signer_refs: Vec<&dyn Signer> = signers.iter().map(|k| k as &dyn Signer).collect();
+        webvh_state.deactivate_with_signers(&signer_refs).await?;
+        println!(
+            "\n{} {} {}",
+            style("DID").color256(9),
+            style(&did).color256(141),
+            style("has been permanently deactivated.").color256(9)
+        );
+        return Ok(());
     }
 
     // If pre-rotation is active, must disable it first
@@ -798,11 +832,9 @@ async fn deactivate_pre_rotation(
     })?;
 
     let new_params = Parameters {
-        update_keys: Some(Arc::new(vec![Multibase::new(
-            new_update_key
-                .get_public_keymultibase()
-                .map_err(map_key_err)?,
-        )])),
+        update_keys: Some(Arc::new(vec![Multibase::new(public_multikey(
+            new_update_key,
+        )?)])),
         next_key_hashes: Some(Arc::new(Vec::new())),
         ..Default::default()
     };
@@ -825,17 +857,8 @@ async fn revoke_entry(
         .last()
         .ok_or_else(|| DIDWebVHError::LogEntryError("No log entries found".to_string()))?;
 
-    let key = last_entry
-        .validated_parameters
-        .active_update_keys
-        .first()
-        .ok_or_else(|| {
-            DIDWebVHError::ParametersError("No active update key available".to_string())
-        })?;
-
-    let signing_key = secrets.find_by_public_key(key.as_str()).ok_or_else(|| {
-        DIDWebVHError::ParametersError(format!("No secret found for update key: {key}"))
-    })?;
+    let params = &last_entry.validated_parameters;
+    let signing_key = update_key_signer(&params.active_update_keys, params, secrets)?;
 
     let new_params = Parameters {
         deactivated: Some(true),
@@ -887,6 +910,7 @@ fn prompt_update_parameters(
         old_entry.validated_parameters.witness.clone(),
         &mut new_params,
         secrets,
+        old_entry.validated_parameters.method.unwrap_or_default(),
     )?;
 
     // Watchers
@@ -907,6 +931,7 @@ fn prompt_update_authorization_keys(
     secrets: &mut UpdateSecrets,
 ) -> Result<(), DIDWebVHError> {
     let theme = ColorfulTheme::default();
+    let version = old_params.method.unwrap_or_default();
 
     if old_params.pre_rotation_active {
         // Pre-rotation mode
@@ -929,11 +954,7 @@ fn prompt_update_authorization_keys(
                 select_update_keys_from_next_hashes(&old_params.next_key_hashes, secrets)?;
             let new_keys: Vec<Multibase> = update_keys
                 .iter()
-                .map(|k| {
-                    k.get_public_keymultibase()
-                        .map(Multibase::new)
-                        .map_err(map_key_err)
-                })
+                .map(|k| public_multikey(k).map(Multibase::new))
                 .collect::<Result<_, _>>()?;
             let new_keys = Arc::new(new_keys);
             new_params.update_keys = Some(new_keys.clone());
@@ -944,18 +965,14 @@ fn prompt_update_authorization_keys(
                 select_update_keys_from_next_hashes(&old_params.next_key_hashes, secrets)?;
             let new_keys: Vec<Multibase> = update_keys
                 .iter()
-                .map(|k| {
-                    k.get_public_keymultibase()
-                        .map(Multibase::new)
-                        .map_err(map_key_err)
-                })
+                .map(|k| public_multikey(k).map(Multibase::new))
                 .collect::<Result<_, _>>()?;
             let new_keys = Arc::new(new_keys);
             new_params.update_keys = Some(new_keys.clone());
             new_params.active_update_keys = new_keys;
 
             // New next key hashes
-            let next_hashes = prompt_create_next_key_hashes_for_update(secrets)?;
+            let next_hashes = prompt_create_next_key_hashes_for_update(secrets, version)?;
             if next_hashes.is_empty() {
                 return Err(DIDWebVHError::ParametersError(
                     "No next key hashes created for pre-rotation mode".to_string(),
@@ -972,7 +989,7 @@ fn prompt_update_authorization_keys(
             "Enable pre-rotation? (Commit to future key hashes for added security)",
             false,
         )? {
-            let next_hashes = prompt_create_next_key_hashes_for_update(secrets)?;
+            let next_hashes = prompt_create_next_key_hashes_for_update(secrets, version)?;
             if next_hashes.is_empty() {
                 return Err(DIDWebVHError::ParametersError(
                     "No next key hashes created for pre-rotation mode".to_string(),
@@ -1010,11 +1027,9 @@ fn prompt_update_authorization_keys(
                     "Would you like to create new update keys to add to the authorized keys?",
                     false,
                 )? {
-                    let keys = prompt_keys()?;
+                    let keys = prompt_keys(version)?;
                     for k in keys {
-                        new_update_keys.push(Multibase::new(
-                            k.get_public_keymultibase().map_err(map_key_err)?,
-                        ));
+                        new_update_keys.push(Multibase::new(public_multikey(&k)?));
                         secrets.add_key(&k)?;
                     }
                 }
@@ -1070,8 +1085,9 @@ fn select_update_keys_from_next_hashes(
 /// Wrapper around `prompt_next_key_hashes` that also stores generated keys in UpdateSecrets.
 fn prompt_create_next_key_hashes_for_update(
     secrets: &mut UpdateSecrets,
+    version: Version,
 ) -> Result<Vec<Multibase>, DIDWebVHError> {
-    let (hashes, keys) = prompt_next_key_hashes()?;
+    let (hashes, keys) = prompt_next_key_hashes(version)?;
     for key in &keys {
         secrets.add_key(key)?;
     }
@@ -1082,6 +1098,7 @@ fn prompt_modify_witness_params(
     old_witness: Option<Arc<Witnesses>>,
     new_params: &mut Parameters,
     secrets: &mut UpdateSecrets,
+    version: Version,
 ) -> Result<(), DIDWebVHError> {
     let theme = ColorfulTheme::default();
 
@@ -1150,17 +1167,24 @@ fn prompt_modify_witness_params(
             .interact()
             .map_err(map_io)?;
 
-        let new_witnesses = prompt_modify_witness_nodes(witness_nodes, new_threshold, secrets)?;
+        let new_witnesses =
+            prompt_modify_witness_nodes(witness_nodes, new_threshold, secrets, version)?;
 
-        new_params.witness = Some(Arc::new(Witnesses::Value {
+        let new_witnesses = Witnesses::Value {
             threshold: new_threshold,
             witnesses: new_witnesses,
+        };
+        new_params.witness = Some(Arc::new(if version.is_v2_0_or_later() {
+            // Witnesses kept from v1.0 have did:key ids.
+            new_witnesses.to_hashed()
+        } else {
+            new_witnesses
         }));
         return Ok(());
     }
 
     // No existing witnesses, create new ones
-    let (witnesses, new_secrets) = prompt_witnesses()?;
+    let (witnesses, new_secrets) = prompt_witnesses(version)?;
     for (did, secret) in new_secrets {
         secrets.witnesses.insert(did, secret);
     }
@@ -1175,6 +1199,7 @@ fn prompt_modify_witness_nodes(
     witnesses: &[Witness],
     threshold: u32,
     secrets: &mut UpdateSecrets,
+    version: Version,
 ) -> Result<Vec<Witness>, DIDWebVHError> {
     let theme = ColorfulTheme::default();
     let mut new_witnesses = Vec::new();
@@ -1215,8 +1240,7 @@ fn prompt_modify_witness_nodes(
             };
 
             for i in 0..count {
-                let (did, key) = generate_did_key(KeyType::Ed25519)
-                    .map_err(|e| DIDWebVHError::DIDError(format!("Key generation failed: {e}")))?;
+                let (did, key) = generate_signing_key(version, &format!("witness #{i:02}"))?;
                 println!(
                     "{} {}",
                     style(format!("Witness #{i:02}:")).color256(69),
@@ -1225,7 +1249,7 @@ fn prompt_modify_witness_nodes(
                 println!(
                     "\t{} {} {} {}",
                     style("publicKeyMultibase:").color256(69),
-                    style(key.get_public_keymultibase().map_err(map_key_err)?).color256(34),
+                    style(public_multikey(&key)?).color256(34),
                     style("privateKeyMultibase:").color256(69),
                     style(key.get_private_keymultibase().map_err(map_key_err)?).color256(214)
                 );
@@ -1503,24 +1527,238 @@ fn load_secrets_from_file(path: &str) -> Result<UpdateSecrets, DIDWebVHError> {
     Ok(secrets)
 }
 
-fn prompt_operation() -> Result<UpdateOperation, DIDWebVHError> {
-    let menu = vec![
-        "Modify  - Update the DID document and/or parameters",
-        "Migrate - Move this DID to a new domain (requires portability)",
-        "Deactivate - Permanently deactivate this DID (irreversible)",
+// ─────────────────────── did:webvh v2.0 and upgrades ───────────────────────
+
+/// Are updates to the DID (as of `entry`) authorized by `nextKeyHashes` alone,
+/// as in did:webvh v2.0?
+fn commits_to_keys(entry: &LogEntryState) -> bool {
+    entry
+        .validated_parameters
+        .method
+        .unwrap_or_default()
+        .is_v2_0_or_later()
+}
+
+/// The key to sign a v1.0 or v1.1 entry: the first of `keys`, or once the log
+/// (validated up to `previous`) has a post-quantum proof, the first
+/// post-quantum one, as v1.1 requires.
+fn update_key_signer<'a>(
+    keys: &[Multibase],
+    previous: &Parameters,
+    secrets: &'a UpdateSecrets,
+) -> Result<&'a Secret, DIDWebVHError> {
+    if keys.is_empty() {
+        return Err(DIDWebVHError::ParametersError(
+            "No active update keys are available to sign this update. A deactivated DID \
+             cannot be updated, and at least one authorization key must be selected."
+                .to_string(),
+        ));
+    }
+    let version = previous.method.unwrap_or_default();
+    keys.iter()
+        .filter_map(|key| secrets.find_by_public_key(key.as_str()))
+        .find(|secret| {
+            !previous.post_quantum_proof_seen
+                || version
+                    .suite_for_key(secret.get_key_type())
+                    .is_some_and(crate::key_auth::is_post_quantum_suite)
+        })
+        .ok_or_else(|| {
+            DIDWebVHError::ParametersError(
+                if previous.post_quantum_proof_seen {
+                    "No secret found for a post-quantum update key, which this DID now needs"
+                } else {
+                    "No secret found for any active update key"
+                }
+                .to_string(),
+            )
+        })
+}
+
+/// The keys to sign a v2.0 entry: the user picks from the secrets whose
+/// hash is in the active `nextKeyHashes`.
+fn select_committed_signers(
+    params: &Parameters,
+    secrets: &UpdateSecrets,
+) -> Result<Vec<Secret>, DIDWebVHError> {
+    let hashes: &[Multibase] = params.next_key_hashes.as_deref().map_or(&[], Vec::as_slice);
+    if hashes.is_empty() {
+        return Err(DIDWebVHError::ParametersError(
+            "nextKeyHashes is empty: updates to this DID have been stopped".to_string(),
+        ));
+    }
+    let available: Vec<&Secret> = hashes
+        .iter()
+        .filter_map(|h| secrets.find_by_hash(h.as_str()))
+        .collect();
+    if available.is_empty() {
+        return Err(DIDWebVHError::ParametersError(
+            "none of the keys committed in nextKeyHashes is in the loaded secrets".to_string(),
+        ));
+    }
+    let labels: Vec<String> = available
+        .iter()
+        .map(|k| {
+            let kt = k.get_key_type();
+            public_multikey(k).map(|mk| format!("{kt:?} {mk:.40}…"))
+        })
+        .collect::<Result<_, _>>()?;
+    let defaults = vec![true; available.len()];
+    let selected = loop {
+        let selected = MultiSelect::with_theme(&ColorfulTheme::default())
+            .with_prompt(
+                "Which committed keys sign this entry? (each adds a proof; once a key \
+                 has signed it can never be committed again)",
+            )
+            .items(&labels)
+            .defaults(&defaults)
+            .interact()
+            .map_err(map_io)?;
+        if !selected.is_empty() {
+            break selected;
+        }
+        println!("{}", style("Select at least one key.").color256(9));
+    };
+    Ok(selected.into_iter().map(|i| available[i].clone()).collect())
+}
+
+/// Parameter changes for a v2.0 entry: optionally commit to new next keys,
+/// then portability, witnesses, watchers and TTL as in earlier versions.
+fn prompt_update_parameters_committed(
+    old_entry: &LogEntryState,
+    secrets: &mut UpdateSecrets,
+) -> Result<Parameters, DIDWebVHError> {
+    let mut new_params = Parameters::default();
+    let old = &old_entry.validated_parameters;
+    let version = old.method.unwrap_or_default();
+
+    println!(
+        "{}",
+        style(
+            "The keys committed in nextKeyHashes authorize updates. \
+             The keys that sign this entry stay authorized only while the current \
+             list is kept."
+        )
+        .color256(69)
+    );
+    if prompt_confirm(
+        "Commit to new next keys (replacing the current list)?",
+        true,
+    )? {
+        let hashes = prompt_create_next_key_hashes_for_update(secrets, version)?;
+        new_params.next_key_hashes = Some(Arc::new(hashes));
+    }
+
+    if let Some(true) = old.portable
+        && prompt_confirm("Disable portability for this DID?", false)?
+    {
+        new_params.portable = Some(false);
+    }
+    prompt_modify_witness_params(old.witness.clone(), &mut new_params, secrets, version)?;
+    prompt_modify_watcher_params(old.watchers.clone(), &mut new_params)?;
+    prompt_modify_ttl(&old.ttl, &mut new_params)?;
+    if old.heartbeat.is_none() && old.method.unwrap_or_default().is_v2_0_or_later() {
+        new_params.heartbeat = prompt_heartbeat()?.map(Arc::new);
+    }
+    Ok(new_params)
+}
+
+/// Upgrade the DID to `version`, signed under the rules of its current
+/// version. v2.0 needs new next keys; v1.1 only if pre-rotation is active.
+async fn do_upgrade(
+    webvh_state: &mut DIDWebVHState,
+    secrets: &mut UpdateSecrets,
+    version: Version,
+) -> Result<(), DIDWebVHError> {
+    let last_entry = webvh_state
+        .log_entries()
+        .last()
+        .ok_or_else(|| DIDWebVHError::LogEntryError("No log entries found".to_string()))?;
+    let params = &last_entry.validated_parameters;
+    let current = params.method.unwrap_or_default();
+    version.ensure_supported()?;
+    let to_v2_0 = version.is_v2_0_or_later();
+    if version.as_f32() <= current.as_f32() {
+        return Err(DIDWebVHError::ParametersError(format!(
+            "this DID is already at {current}: it cannot be upgraded to {version}"
+        )));
+    }
+
+    let mut notes = format!(
+        "The SCID stays the same. Resolvers that do not support {version} will stop \
+         resolving this DID."
+    );
+    if to_v2_0 {
+        notes.push_str(
+            " updateKeys is dropped: from now on, only keys committed in nextKeyHashes \
+             can sign. The implicit #files and #whois services are no longer added.",
+        );
+    } else {
+        notes.push_str(
+            " The next entries may use ML-DSA (post-quantum) keys. Once one has a \
+             post-quantum proof, every later one must.",
+        );
+    }
+    println!(
+        "\n{}\n\t{}",
+        style(format!("Upgrading to {version} (DRAFT specification)")).color256(214),
+        style(notes).color256(69)
+    );
+    if !prompt_confirm(&format!("Upgrade this DID to {version}?"), false)? {
+        return Err(DIDWebVHError::DIDError("Upgrade cancelled".to_string()));
+    }
+
+    // Signers, under the rules of the current version.
+    let signers: Vec<Secret> = if params.pre_rotation_active {
+        select_update_keys_from_next_hashes(&params.next_key_hashes, secrets)?
+    } else {
+        vec![update_key_signer(&params.active_update_keys, params, secrets)?.clone()]
+    };
+
+    // Always required for v2.0 unless pre-rotation is active; for v1.1, only if
+    // it is.
+    let hashes = if to_v2_0 || params.pre_rotation_active {
+        Some(prompt_create_next_key_hashes_for_update(secrets, version)?)
+    } else {
+        None
+    };
+    let signer_refs: Vec<&dyn Signer> = signers.iter().map(|k| k as &dyn Signer).collect();
+    webvh_state
+        .upgrade_to(version, hashes, &signer_refs)
+        .await?;
+    println!("{}", style(format!("Upgraded to {version}")).color256(34));
+    Ok(())
+}
+
+fn prompt_operation(current: Version) -> Result<UpdateOperation, DIDWebVHError> {
+    let mut menu = vec![
+        (
+            UpdateOperation::Modify,
+            "Modify  - Update the DID document and/or parameters".to_string(),
+        ),
+        (
+            UpdateOperation::Migrate,
+            "Migrate - Move this DID to a new domain (requires portability)".to_string(),
+        ),
+        (
+            UpdateOperation::Revoke,
+            "Deactivate - Permanently deactivate this DID (irreversible)".to_string(),
+        ),
     ];
+    for version in [Version::V1_1, Version::V2_0] {
+        if version.as_f32() > current.as_f32() && version.is_supported() {
+            menu.push((
+                UpdateOperation::Upgrade(version),
+                format!("Upgrade - Move this DID to {version} (DRAFT, experimental)"),
+            ));
+        }
+    }
 
     let selection = Select::with_theme(&ColorfulTheme::default())
         .with_prompt("What would you like to do?")
-        .items(&menu)
+        .items(menu.iter().map(|(_, label)| label))
         .default(0)
         .interact()
         .map_err(map_io)?;
-
-    match selection {
-        0 => Ok(UpdateOperation::Modify),
-        1 => Ok(UpdateOperation::Migrate),
-        2 => Ok(UpdateOperation::Revoke),
-        _ => Err(DIDWebVHError::DIDError("Invalid selection".to_string())),
-    }
+    Ok(menu.swap_remove(selection).0)
 }

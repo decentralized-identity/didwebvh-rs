@@ -4,13 +4,11 @@
 
 use super::LogEntry;
 use crate::{
-    DIDWebVHError, Multibase, SCID_HOLDER,
-    log_entry::{
-        LogEntryMethods, resolve_proof_key, spec_1_0::LogEntry1_0, spec_1_0_pre::LogEntry1_0Pre,
-    },
+    DIDWebVHError, Multibase, SCID_HOLDER, Version, key_auth,
+    log_entry::{LogEntryMethods, resolve_proof_key},
     parameters::Parameters,
 };
-use affinidi_data_integrity::VerifyOptions;
+use affinidi_data_integrity::{VerifyOptions, did_vm::ResolvedKey};
 use std::{
     fs::File,
     io::{self, BufRead},
@@ -76,6 +74,12 @@ impl LogEntry {
     ) -> Result<Parameters, DIDWebVHError> {
         debug!("Verifiying LogEntry: {}", self.get_version_id());
 
+        let version = self.get_webvh_version();
+        if version.is_v2_0_or_later() {
+            return self.verify_log_entry_v2_0(version, previous_log_entry, previous_parameters);
+        }
+        crate::url::check_state_id(version, self.get_state())?;
+
         // Ensure we are dealing with a signed LogEntry
         let proofs = self.get_proofs();
         if proofs.is_empty() {
@@ -83,15 +87,6 @@ impl LogEntry {
                 "Missing proof in the signed LogEntry!".to_string(),
             ));
         }
-
-        // The `method` in force for this entry — its own, else the one before
-        // it (`Parameters::validate` refuses a move to an earlier version) —
-        // decides the cryptosuites its proofs may use.
-        let version = self
-            .get_parameters()
-            .method
-            .or(previous_parameters.and_then(|p| p.method))
-            .unwrap_or_default();
 
         // Every proof's shape, before anything else is read from the entry.
         let mut signing_keys = Vec::with_capacity(proofs.len());
@@ -107,9 +102,8 @@ impl LogEntry {
             // The cryptosuite must be the one the active version binds to
             // the signing key's type (`Version::suite_for_key`): v1.0 permits
             // eddsa-jcs-2022 only; v1.1 adds mldsa44-jcs-2024 and
-            // mldsa65-jcs-2024 (with the `experimental-pqc` feature, while
-            // v1.1 is a draft), and requires rejecting mldsa87-jcs-2024 until
-            // it is defined. Binding the suite to the key blocks algorithm
+            // mldsa65-jcs-2024, and requires rejecting mldsa87-jcs-2024 while
+            // it is pending. Binding the suite to the key blocks algorithm
             // substitution: the key bytes are decoded from the did:key
             // independently of the suite, so a proof that names another suite
             // would feed them to a verifier they were not made for. RDFC
@@ -126,7 +120,17 @@ impl LogEntry {
                         .join(" or "),
                 )));
             }
-            let signing_key = resolve_proof_key(proof)?;
+            let signing_key = if version.is_v1_1_or_later() {
+                // v1.1 §"Key Types and Encodings" and §"Proof Verification
+                // Methods": one encoding per key type, and the did:key URL
+                // in the one form its key type takes. (For the Ed25519 keys
+                // of v1.0, `check_signing_key_authorized` covers both.)
+                let key = key_auth::ProofKey::from_proof(proof)?;
+                key.require_canonical()?;
+                ResolvedKey::new(key.key_type, key.public_key_bytes)
+            } else {
+                resolve_proof_key(proof)?
+            };
             let bound_suite = version.suite_for_key(signing_key.key_type);
             if bound_suite != Some(proof.cryptosuite) {
                 return Err(DIDWebVHError::ValidationError(match bound_suite {
@@ -142,11 +146,15 @@ impl LogEntry {
                     ),
                 }));
             }
+            if version.is_v1_1_or_later() {
+                key_auth::require_canonical_proof_value(proof)?;
+            }
             signing_keys.push(signing_key);
         }
 
         // Ensure the Parameters are correctly setup
-        let parameters = match self.get_parameters().validate(previous_parameters) {
+        let entry_parameters = self.get_parameters();
+        let mut parameters = match entry_parameters.validate(previous_parameters) {
             Ok(params) => params,
             Err(e) => {
                 return Err(DIDWebVHError::LogEntryError(format!(
@@ -195,21 +203,12 @@ impl LogEntry {
             _ => &parameters.active_update_keys,
         };
 
-        // The document every proof signs: the entry without its proofs.
-        let verify_doc = match self {
-            LogEntry::Spec1_0(log_entry) => LogEntry::Spec1_0(LogEntry1_0 {
-                proof: Vec::new(),
-                ..log_entry.clone()
-            }),
-            LogEntry::Spec1_0Pre(log_entry) => LogEntry::Spec1_0Pre(LogEntry1_0Pre {
-                proof: Vec::new(),
-                ..log_entry.clone()
-            }),
-        };
+        // Verify Signature
+        let mut verify_doc = self.clone();
+        verify_doc.clear_proofs();
 
-        // didwebvh 1.1 §"Authorized Keys": an entry may carry more than one
-        // proof (a proof set, which Data Integrity — and so v1.0 — always
-        // permitted). Every proof must pass every check, and no key may sign
+        // An entry may carry more than one proof (a Data Integrity proof
+        // set). Every proof must pass every check, and no key may sign
         // more than one of them.
         let mut signers: Vec<Vec<u8>> = Vec::with_capacity(proofs.len());
         let mut has_post_quantum_proof = false;
@@ -242,26 +241,8 @@ impl LogEntry {
                     DIDWebVHError::LogEntryError(format!("Signature verification failed: {e}"))
                 })?;
 
-            has_post_quantum_proof |= crate::is_post_quantum_suite(proof.cryptosuite);
+            has_post_quantum_proof |= key_auth::is_post_quantum_suite(proof.cryptosuite);
             signers.push(signing_key.public_key_bytes);
-        }
-
-        // didwebvh 1.1 §"Post-Quantum Proofs": once an entry has a proof that
-        // uses a post-quantum cryptosuite, every later entry must have one.
-        // The log is verified in order and every entry is held to this, so the
-        // entry before this one had a post-quantum proof if any earlier one did.
-        if !has_post_quantum_proof
-            && previous_log_entry.is_some_and(|previous| {
-                previous
-                    .get_proofs()
-                    .iter()
-                    .any(|p| crate::is_post_quantum_suite(p.cryptosuite))
-            })
-        {
-            return Err(DIDWebVHError::ValidationError(
-                "The previous entry has a post-quantum proof, so this entry must have one too"
-                    .to_string(),
-            ));
         }
 
         // As a version of this LogEntry gets modified to recalculate hashes,
@@ -284,15 +265,214 @@ impl LogEntry {
         // Do we need to calculate the SCID for the first logEntry?
         if previous_log_entry.is_none() {
             // First LogEntry and we must validate the SCID
-            working_entry.verify_scid()?;
+            working_entry.verify_scid(None)?;
         }
+
+        // The v1.1 rule that a post-quantum proof cannot be dropped, and the
+        // used keys, for a later upgrade to v2.0.
+        // `check_signing_key_authorized` above has already required each
+        // verificationMethod to be a did:key one.
+        let signers = proofs
+            .iter()
+            .map(|p| {
+                crate::did_key::vm_multikey(&p.verification_method).map(key_auth::canonical_or_raw)
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        parameters.record_proof_keys(&entry_parameters, &signers, has_post_quantum_proof)?;
 
         debug!("LogEntry {} successfully verified", self.get_version_id());
 
         Ok(parameters)
     }
 
+    /// Verifies a did:webvh v2.0 entry (draft,
+    /// decentralized-identity/didwebvh PRs #316 + #319 + #320).
+    ///
+    /// 1. `state`: a v2.0 entry may leave it out, unless it is the first
+    ///    entry or the first one under v2.0. Its `id` must be one the version
+    ///    permits.
+    /// 2. Each proof: `assertionMethod`; the cryptosuite for its key type
+    ///    ([`Version::suite_for_key`]); a did:key verificationMethod in the
+    ///    one form its key type takes; a valid signature; no key signing
+    ///    twice.
+    /// 3. Parameters: [`Parameters::validate`] (no `updateKeys`, first entry
+    ///    sets `nextKeyHashes`, no downgrade, ...).
+    /// 4. Authorization: the first entry's keys are bound into the SCID (step
+    ///    6); a later entry's keys hash into the active `nextKeyHashes`; the
+    ///    entry upgrading a DID from an earlier version follows §Upgrading ([`Self::authorize_v2_0_keys`]).
+    /// 5. Used keys and the post-quantum ratchet
+    ///    ([`Parameters::record_proof_keys`]).
+    /// 6. versionId / entryHash, versionTime, portability, and — for the
+    ///    first entry — the SCID computed with the signing key string as the
+    ///    `versionId` input.
+    fn verify_log_entry_v2_0(
+        &self,
+        version: Version,
+        previous_log_entry: Option<&LogEntry>,
+        previous_parameters: Option<&Parameters>,
+    ) -> Result<Parameters, DIDWebVHError> {
+        version.ensure_supported()?;
+        match self.published_state() {
+            Some(state) => crate::url::check_state_id(version, state)?,
+            None if previous_log_entry.is_some_and(|p| p.get_webvh_version() == version) => {}
+            None => {
+                return Err(DIDWebVHError::ValidationError(format!(
+                    "the first {version} log entry must have a state"
+                )));
+            }
+        }
+
+        let proofs = self.get_proofs();
+        if proofs.is_empty() {
+            return Err(DIDWebVHError::ValidationError(
+                "Missing proof in the signed LogEntry!".to_string(),
+            ));
+        }
+
+        let mut verify_doc = self.clone();
+        verify_doc.clear_proofs();
+
+        let mut signing_keys: Vec<String> = Vec::with_capacity(proofs.len());
+        let mut has_post_quantum_proof = false;
+        for proof in proofs {
+            if proof.proof_purpose != "assertionMethod" {
+                return Err(DIDWebVHError::ValidationError(format!(
+                    "Invalid proofPurpose '{}': must be 'assertionMethod'",
+                    proof.proof_purpose
+                )));
+            }
+            if !version.permitted_suites().contains(&proof.cryptosuite) {
+                return Err(DIDWebVHError::ValidationError(format!(
+                    "Invalid cryptosuite {}: {version} log entry proofs must use \
+                     eddsa-jcs-2022, mldsa44-jcs-2024 or mldsa65-jcs-2024",
+                    proof.cryptosuite
+                )));
+            }
+            let key = key_auth::ProofKey::from_proof(proof)?;
+            let bound_suite = version.suite_for_key(key.key_type);
+            if bound_suite != Some(proof.cryptosuite) {
+                return Err(DIDWebVHError::ValidationError(format!(
+                    "Invalid cryptosuite {}: the signing key is {:?}, which a {version} \
+                     proof may sign only with {}",
+                    proof.cryptosuite,
+                    key.key_type,
+                    bound_suite.map_or_else(|| "no cryptosuite".to_string(), |s| s.to_string()),
+                )));
+            }
+            key.require_canonical()?;
+            key_auth::require_canonical_proof_value(proof)?;
+            if signing_keys.contains(&key.multikey) {
+                return Err(DIDWebVHError::ValidationError(
+                    "a key must not sign more than one proof of a log entry".to_string(),
+                ));
+            }
+            proof
+                .verify_with_public_key(
+                    &verify_doc,
+                    key.public_key_bytes.as_slice(),
+                    VerifyOptions::new(),
+                )
+                .map_err(|e| {
+                    DIDWebVHError::LogEntryError(format!("Signature verification failed: {e}"))
+                })?;
+            has_post_quantum_proof |= key_auth::is_post_quantum_suite(proof.cryptosuite);
+            signing_keys.push(key.multikey);
+        }
+
+        let entry_parameters = self.get_parameters();
+        let mut parameters = entry_parameters
+            .validate(previous_parameters)
+            .map_err(|e| {
+                DIDWebVHError::LogEntryError(format!("Failed to validate parameters: {e}"))
+            })?;
+
+        match (previous_log_entry, previous_parameters) {
+            // First entry: authorized by the SCID binding, checked below.
+            (None, _) => {}
+            (Some(_), Some(previous)) => {
+                Self::authorize_v2_0_keys(version, previous, &signing_keys)?;
+            }
+            (Some(_), None) => {
+                return Err(DIDWebVHError::ValidationError(
+                    "the previous entry's validated parameters are required".to_string(),
+                ));
+            }
+        }
+
+        parameters.record_proof_keys(&entry_parameters, &signing_keys, has_post_quantum_proof)?;
+
+        let mut working_entry = verify_doc;
+        working_entry.verify_version_id(previous_log_entry)?;
+        self.verify_version_time(previous_log_entry)?;
+        if let Some(previous) = previous_log_entry {
+            self.verify_portability(previous, &parameters)?;
+        }
+        if previous_log_entry.is_none() {
+            let signing_key_string = key_auth::signing_key_string(&signing_keys)?;
+            working_entry.verify_scid(Some(&signing_key_string))?;
+        }
+
+        debug!("LogEntry {} successfully verified", self.get_version_id());
+        Ok(parameters)
+    }
+
+    /// Are `signing_keys` (canonical multikeys) authorized to sign a v2.0
+    /// entry that follows an entry whose validated parameters are `previous`?
+    ///
+    /// - After a v2.0 entry: each key's hash must be in the active
+    ///   `nextKeyHashes`. An empty list authorizes nothing: updates stopped.
+    /// - Upgrading from v1.x with pre-rotation active: the same, against the
+    ///   v1.x `nextKeyHashes`.
+    /// - Upgrading from v1.x without pre-rotation: each key must be in the
+    ///   active `updateKeys` — the keys that could have signed the entry
+    ///   under v1.x.
+    pub(crate) fn authorize_v2_0_keys(
+        version: Version,
+        previous: &Parameters,
+        signing_keys: &[String],
+    ) -> Result<(), DIDWebVHError> {
+        let upgrading = !previous.method.unwrap_or_default().is_v2_0_or_later();
+        if upgrading && !previous.pre_rotation_active {
+            for key in signing_keys {
+                if !previous
+                    .active_update_keys
+                    .iter()
+                    .any(|k| k.as_str() == key)
+                {
+                    return Err(DIDWebVHError::ValidationError(format!(
+                        "Signing key ({key}) is not in the active updateKeys, so it cannot \
+                         sign the entry upgrading the DID to {version}"
+                    )));
+                }
+            }
+            return Ok(());
+        }
+
+        let hashes = match &previous.next_key_hashes {
+            Some(hashes) if !hashes.is_empty() => hashes,
+            _ => {
+                return Err(DIDWebVHError::ValidationError(
+                    "no key is authorized to sign this entry: the active nextKeyHashes is empty \
+                     (updates to the DID have been stopped)"
+                        .to_string(),
+                ));
+            }
+        };
+        for key in signing_keys {
+            let hash = key_auth::key_hash(key);
+            if !hashes.iter().any(|h| h.as_str() == hash) {
+                warn!("Signing key {key} is not authorized");
+                return Err(DIDWebVHError::ValidationError(format!(
+                    "Signing key ({key}) is not authorized: its hash ({hash}) is not in the \
+                     active nextKeyHashes"
+                )));
+            }
+        }
+        Ok(())
+    }
+
     /// Ensures that the signing key exists in the currently aothorized keys
+    ///
     /// Format of authorized keys will be a multikey E.g. z6Mkr46vzpmne5FJTE1TgRHrWkoc5j9Kb1suMYtxkdvgMu15
     /// Format of proof_key will be a DID (only supports DID:key)
     /// Returns true if key is authorized or false if not
@@ -306,8 +486,7 @@ impl LogEntry {
         }
 
         // The proof's verificationMethod must be the did:key verification method of
-        // an authorized key `{mb}`: `did:key:{mb}#{mb}`, or `did:key:{mb}#vm` for
-        // ML-DSA / SLH-DSA (w3c-ccg/did-key-spec#78). Signature verification later
+        // an authorized key `{mb}`: `did:key:{mb}#{mb}`. Signature verification later
         // decodes the public key from the DID *body* (before `#`) via
         // `resolve_did_key`, so authorization is decided on the body too: checking
         // the fragment would let `did:key:<attacker>#<authorized>` pass
@@ -316,11 +495,7 @@ impl LogEntry {
         let Ok(body) = crate::did_key::vm_multikey(proof_key) else {
             return false;
         };
-        // A post-quantum update key may be held in either encoding.
-        let forms = crate::did_key::key_string_forms(body);
-        authorized_keys
-            .iter()
-            .any(|k| forms.iter().any(|f| f.as_str() == k.as_str()))
+        authorized_keys.iter().any(|k| k.as_str() == body)
     }
 
     /// Checks the version ID of a LogEntry against the previous LogEntry
@@ -375,8 +550,20 @@ impl LogEntry {
         previous: &LogEntry,
         parameters: &Parameters,
     ) -> Result<(), DIDWebVHError> {
-        let current_id = self.get_state().get("id").and_then(|v| v.as_str());
+        // An entry without a `state` changes nothing about the document.
+        let Some(state) = self.published_state() else {
+            return Ok(());
+        };
+        let current_id = state.get("id").and_then(|v| v.as_str());
         let previous_id = previous.get_state().get("id").and_then(|v| v.as_str());
+        if previous_id.is_none() && previous.published_state().is_none() {
+            // Without the active document a move could not be detected.
+            return Err(DIDWebVHError::ValidationError(
+                "the previous entry has no state of its own; call LogEntry::inherit_state on it \
+                 first"
+                    .to_string(),
+            ));
+        }
 
         // Portability lets the host/path change; the SCID never does. Without
         // this, a portable DID could set entry N's state.id to
@@ -409,8 +596,7 @@ impl LogEntry {
             }
 
             // Per spec: the previous DID string MUST appear in alsoKnownAs
-            let has_previous_in_also_known_as = self
-                .get_state()
+            let has_previous_in_also_known_as = state
                 .get("alsoKnownAs")
                 .and_then(|v| v.as_array())
                 .is_some_and(|arr| {
@@ -451,8 +637,13 @@ impl LogEntry {
         Ok(())
     }
 
-    /// Verifies that the SCID is correct for the first log entry
-    fn verify_scid(&mut self) -> Result<(), DIDWebVHError> {
+    /// Verifies that the SCID is correct for the first log entry.
+    ///
+    /// The `versionId` input to the SCID is the literal `{SCID}` for a v1.0
+    /// entry (`signing_key_string` = `None`) and the signing key string for a
+    /// v1.1 or v2.0 entry: the sorted, space-joined multikeys of every key that
+    /// signed it, so the SCID binds who created the DID.
+    fn verify_scid(&mut self, signing_key_string: Option<&str>) -> Result<(), DIDWebVHError> {
         self.set_version_id(SCID_HOLDER);
 
         let scid = self
@@ -467,18 +658,27 @@ impl LogEntry {
             DIDWebVHError::LogEntryError(format!("Failed to serialize log entry: {e}"))
         })?;
 
-        let scid_entry: LogEntry = match self {
-            LogEntry::Spec1_0(_) => LogEntry::Spec1_0(
-                serde_json::from_str(&temp.replace(&scid, SCID_HOLDER)).map_err(|e| {
-                    DIDWebVHError::LogEntryError(format!("Failed to deserialize log entry: {e}"))
-                })?,
-            ),
-            LogEntry::Spec1_0Pre(_) => LogEntry::Spec1_0Pre(
-                serde_json::from_str(&temp.replace(&scid, SCID_HOLDER)).map_err(|e| {
-                    DIDWebVHError::LogEntryError(format!("Failed to deserialize log entry: {e}"))
-                })?,
-            ),
+        let replaced = temp.replace(&scid, SCID_HOLDER);
+        let parse_err = |e: serde_json::Error| {
+            DIDWebVHError::LogEntryError(format!("Failed to deserialize log entry: {e}"))
         };
+        let mut scid_entry: LogEntry = match self {
+            LogEntry::Spec1_0(_) => {
+                LogEntry::Spec1_0(serde_json::from_str(&replaced).map_err(parse_err)?)
+            }
+            LogEntry::Spec1_0Pre(_) => {
+                LogEntry::Spec1_0Pre(serde_json::from_str(&replaced).map_err(parse_err)?)
+            }
+            LogEntry::Spec1_1(_) => {
+                LogEntry::Spec1_1(serde_json::from_str(&replaced).map_err(parse_err)?)
+            }
+            LogEntry::Spec2_0(_) => {
+                LogEntry::Spec2_0(serde_json::from_str(&replaced).map_err(parse_err)?)
+            }
+        };
+        if let Some(signing_key_string) = signing_key_string {
+            scid_entry.set_version_id(signing_key_string);
+        }
 
         let verify_scid = scid_entry.generate_first_scid()?;
         if scid != verify_scid {
@@ -981,47 +1181,6 @@ mod tests {
         assert!(!LogEntry::check_signing_key_authorized(
             &Arc::new(authorized_keys),
             &format!("did:key:{authorized}#{attacker}"),
-        ));
-    }
-
-    /// A post-quantum key's verificationMethod is `did:key:u…#vm`
-    /// (w3c-ccg/did-key-spec#78). It is authorized by its update key in either
-    /// encoding; the pre-#78 `#u…` fragment still is; any other fragment, a `z`
-    /// ML-DSA did:key, or another key's body is not.
-    #[test]
-    fn test_authorized_post_quantum_vm_fragment() {
-        use affinidi_encoding::{ML_DSA_44_PUB, encode_multikey, encode_multikey_canonical};
-        let u = encode_multikey_canonical(ML_DSA_44_PUB, &[7u8; 1312]);
-        let z = encode_multikey(ML_DSA_44_PUB, &[7u8; 1312]);
-        let other = encode_multikey_canonical(ML_DSA_44_PUB, &[8u8; 1312]);
-        for held in [&u, &z] {
-            let keys = Arc::new(vec![Multibase::new(held.as_str())]);
-            assert!(LogEntry::check_signing_key_authorized(
-                &keys,
-                &format!("did:key:{u}#vm")
-            ));
-            assert!(LogEntry::check_signing_key_authorized(
-                &keys,
-                &format!("did:key:{u}#{u}")
-            ));
-            assert!(!LogEntry::check_signing_key_authorized(
-                &keys,
-                &format!("did:key:{u}#key-0")
-            ));
-            assert!(!LogEntry::check_signing_key_authorized(
-                &keys,
-                &format!("did:key:{z}#vm")
-            ));
-            assert!(!LogEntry::check_signing_key_authorized(
-                &keys,
-                &format!("did:key:{other}#vm")
-            ));
-        }
-        // `#vm` is not a classical key's fragment.
-        let ed = "z6Mkr46vzpmne5FJTE1TgRHrWkoc5j9Kb1suMYtxkdvgMu15";
-        assert!(!LogEntry::check_signing_key_authorized(
-            &Arc::new(vec![Multibase::new(ed)]),
-            &format!("did:key:{ed}#vm")
         ));
     }
 

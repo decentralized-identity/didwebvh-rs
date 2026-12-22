@@ -43,6 +43,18 @@ impl DIDMethodResolver for DIDWebVH {
                 .resolve(method_specific_id, ResolveOptions::default())
                 .await
             {
+                Ok((log_entry, _)) if log_entry.is_withheld() => {
+                    // Deactivated by a missed heartbeat: "MUST NOT return a
+                    // DIDDoc", and not an error.
+                    let content_type = options.accept.unwrap_or(MediaType::Json);
+                    Ok(resolution::Output::new(
+                        Vec::new(),
+                        document::Metadata {
+                            deactivated: Some(true),
+                        },
+                        resolution::Metadata::from_content_type(Some(content_type.to_string())),
+                    ))
+                }
                 Ok((log_entry, _)) => {
                     let document: Document = serde_json::from_value(log_entry.get_state().clone())
                         .map_err(|e| {
