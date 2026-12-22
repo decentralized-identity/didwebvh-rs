@@ -4,7 +4,7 @@
 //! using the high-level programmatic update API.
 //!
 //! Run with: `cargo run --example update_did`
-//! Try PQC: `cargo run --example update_did --features experimental-v1_1 -- --key-type ml-dsa-44`
+//! Try PQC: `cargo run --example update_did --features experimental-pqc -- --key-type ml-dsa-44`
 
 #[path = "common/suite.rs"]
 mod suite;
@@ -12,6 +12,7 @@ mod suite;
 use clap::Parser;
 use didwebvh_rs::{did_key::generate_did_key, prelude::*};
 use serde_json::json;
+use std::sync::Arc;
 
 use suite::Suite;
 
@@ -29,11 +30,6 @@ async fn main() {
     let (_did, signing_key) = generate_did_key(args.key_type.key_type()).unwrap();
     let pk = signing_key.get_public_multikey().unwrap();
 
-    // did:webvh 1.1 (post-quantum suites) commits to the next signer up front;
-    // 1.0 keeps signing with the same key.
-    let (_did, next_key) = generate_did_key(args.key_type.key_type()).unwrap();
-    let parameters = args.key_type.genesis_parameters(&signing_key, &next_key);
-
     // Create the DID using the high-level API
     let create_config = CreateDIDConfig::builder()
         .address("https://example.com/")
@@ -50,7 +46,11 @@ async fn main() {
             "authentication": ["{DID}#key-0"],
             "assertionMethod": ["{DID}#key-0"],
         }))
-        .parameters(parameters.clone())
+        .parameters(Parameters {
+            method: args.key_type.method(),
+            update_keys: Some(Arc::new(vec![Multibase::new(pk.clone())])),
+            ..Default::default()
+        })
         .build()
         .expect("Failed to build create config");
 
@@ -65,7 +65,11 @@ async fn main() {
         .create_log_entry(
             None,
             create_result.log_entry().get_state(),
-            &parameters,
+            &Parameters {
+                method: args.key_type.method(),
+                update_keys: Some(Arc::new(vec![Multibase::new(pk)])),
+                ..Default::default()
+            },
             &signing_key,
         )
         .await
@@ -83,10 +87,9 @@ async fn main() {
     );
 
     // Update the DID using the high-level API
-    let update_signer = args.key_type.second_signer(signing_key, next_key);
     let update_config = UpdateDIDConfig::builder()
         .state(state)
-        .signing_key(update_signer)
+        .signing_key(signing_key)
         .document(updated_doc)
         .build()
         .expect("Failed to build update config");

@@ -37,23 +37,19 @@ arbitrary = ["dep:arbitrary"]
 # Requires a nightly toolchain; keeping it off by default is what lets
 # `--all-targets` succeed on stable.
 nightly = []
-# The post-quantum cryptosuites and key types (ML-DSA, SLH-DSA). On its own
-# this changes nothing a log may contain: did:webvh 1.0 permits Ed25519 only.
-# It lets a caller accept a witness cryptosuite the active version does not
-# permit, through `WitnessVerifyOptions::extra_allowed_suites`. The draft
-# versions below, which do permit ML-DSA, turn it on.
+# did:webvh v1.1 (DRAFT: decentralized-identity/didwebvh PR #324, unmerged):
+# the post-quantum cryptosuites and key types (ML-DSA). Reads and writes
+# `did:webvh:1.1` logs; without it, a log that declares `did:webvh:1.1` is
+# refused as unsupported. did:webvh 1.0 permits Ed25519 only, so 1.0 logs are
+# unaffected. See README "did:webvh v1.1".
 experimental-pqc = [
   "affinidi-data-integrity/post-quantum",
   "affinidi-secrets-resolver/post-quantum",
 ]
-# did:webvh v1.1 (DRAFT: decentralized-identity/didwebvh PR #325, unmerged).
-# Reads and writes `did:webvh:1.1` logs. Without it, a log that declares
-# `did:webvh:1.1` is refused as unsupported. See README "did:webvh v1.1".
-experimental-v1_1 = ["experimental-pqc"]
 # did:webvh v2.0 (DRAFT: the v2.0-alpha text plus the open decentralized-identity
 # /didwebvh PRs #316, #318, #319, #320, #321 and #329). Reads and writes
-# `did:webvh:2.0` logs. Independent of `experimental-v1_1`: a log that also has
-# v1.1 entries needs both. See README "did:webvh v2.0".
+# `did:webvh:2.0` logs. Includes `experimental-pqc`, so logs upgraded from v1.1
+# resolve too. See README "did:webvh v2.0".
 experimental-v2_0 = ["experimental-pqc"]
 
 [dependencies]

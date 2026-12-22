@@ -3,7 +3,7 @@
 //! - `proof` may be one Data Integrity proof object or an array of them (a
 //!   proof set). Both are read; an array is always written. The entry hash
 //!   does not cover `proof`, so this changes no versionId.
-//! - A stored proof may name its key by hash: `verificationHash` in place of
+//! - A stored v2.0 proof may name its key by hash: `verificationHash` in place of
 //!   `verificationMethod` (§Proof Verification Methods). `DataIntegrityProof`
 //!   has no such member, so it is held as a marker in `verification_method`
 //!   (see [`crate::key_auth::proof_verification_hash`]) until the verifier
@@ -95,4 +95,33 @@ pub(crate) fn deserialize<'de, D: Deserializer<'de>>(
         .into_iter()
         .map(|p| from_value(p).map_err(D::Error::custom))
         .collect()
+}
+
+/// The v1.1 form: one proof object or an array, without `verificationHash`,
+/// which only v2.0 has.
+pub(crate) mod by_method {
+    use super::{DataIntegrityProof, Deserializer, HASH, Serializer, key_auth};
+    use serde::de::Error as _;
+
+    pub(crate) fn serialize<S: Serializer>(
+        proofs: &[DataIntegrityProof],
+        serializer: S,
+    ) -> Result<S::Ok, S::Error> {
+        super::serialize(proofs, serializer)
+    }
+
+    pub(crate) fn deserialize<'de, D: Deserializer<'de>>(
+        deserializer: D,
+    ) -> Result<Vec<DataIntegrityProof>, D::Error> {
+        let proofs = super::deserialize(deserializer)?;
+        if proofs
+            .iter()
+            .any(|p| key_auth::proof_verification_hash(p).is_some())
+        {
+            return Err(D::Error::custom(format!(
+                "a did:webvh:1.1 proof must have a verificationMethod, not a {HASH}"
+            )));
+        }
+        Ok(proofs)
+    }
 }

@@ -2,32 +2,13 @@
 
 ## Unreleased
 
-### Release 0.12.0 — experimental did:webvh v1.1 and v2.0 (breaking)
+### Release 0.12.0 — experimental did:webvh v2.0, and v1.1 updated (breaking)
 
 Both versions are unmerged drafts, off by default. v1.0 is unaffected unless
 listed under *Changed* or *Fixed*.
 
 #### Added
 
-- **`experimental-v1_1` feature: the draft did:webvh v1.1**
-  ([didwebvh#325](https://github.com/decentralized-identity/didwebvh/pull/325)).
-  Without it a `did:webvh:1.1` log is refused.
-  - There is no `updateKeys`. The first entry's signers are bound into the SCID
-    through the signing key string. Later signers are authorized by hash in
-    `nextKeyHashes`, which `[]` stops. Used keys cannot be re-committed, items
-    must be unique SHA-256 multihashes, and every proof of a proof set is
-    verified.
-  - Witness `id`s are the hash of the witness's multikey. A list inherited from
-    v1.0 keeps its `did:key` ids until it is replaced. Witnesses introduced
-    where there were none must approve the entry that introduces them.
-  - `verificationHash`: a proof may name a key that an earlier entry's proof
-    revealed by its hash. `DIDWebVHState::shorten_last_proofs` writes it.
-  - ML-DSA verification methods must be `did:key:u…#vm`
-    ([did-key-spec#78](https://github.com/w3c-ccg/did-key-spec/pull/78)), with
-    base64url multikeys and `proofValue`s.
-  - An entry's `proof` may be a single object as well as an array. It is always
-    written as an array.
-  - The draft's SCID examples are tested (`tests/v1_1.rs`).
 - **`experimental-v2_0` feature: the draft did:webvh v2.0** — the v2.0-alpha
   text plus didwebvh PRs
   [#316](https://github.com/decentralized-identity/didwebvh/pull/316),
@@ -36,8 +17,15 @@ listed under *Changed* or *Fixed*.
   [#320](https://github.com/decentralized-identity/didwebvh/pull/320),
   [#321](https://github.com/decentralized-identity/didwebvh/pull/321) and
   [#329](https://github.com/decentralized-identity/didwebvh/pull/329).
-  Without it a `did:webvh:2.0` log is refused. It has v1.1's key and witness
-  rules, and:
+  Without it a `did:webvh:2.0` log is refused. It has v1.1's cryptosuites and
+  post-quantum rule, and:
+  - no `updateKeys`. The first entry's signers are bound into the SCID through
+    the signing key string. Later signers are authorized by hash in
+    `nextKeyHashes`, which `[]` stops. Used keys cannot be re-committed;
+  - witness `id`s that are the hash of the witness's multikey. A list inherited
+    from v1.x keeps its `did:key` ids until it is replaced;
+  - `verificationHash`: a proof may name a key that an earlier entry's proof
+    revealed by its hash. `DIDWebVHState::shorten_last_proofs` writes it;
   - no implicit `#files` and `#whois` services;
   - strict identifier syntax and character-for-character DID comparison;
   - the `heartbeat` parameter. A missed heartbeat deactivates the DID:
@@ -47,14 +35,16 @@ listed under *Changed* or *Fixed*.
     (`LogEntry::published_state`);
   - IP address DIDs, subject to `HostPolicy`;
   - at most as many witness proofs per entry as it has witnesses.
-- Upgrading from v1.0 to v1.1 or v2.0, and from v1.1 to v2.0. The SCID is
-  kept, and downgrades are refused.
+- Upgrading a DID to v2.0 from v1.0 or v1.1, keeping its SCID.
+- **v1.1 proof sets.** A v1.1 entry can be created with several signers
+  (resolving them already worked), and its `proof` may be read as a single
+  object as well as an array.
 - `DIDWebVHState::create_log_entry_with_signers`, `deactivate_with_signers`,
-  `rotate_next_key_hashes`, `upgrade_to`, `upgrade_to_v1_1` and
-  `heartbeat_missed`; `UpdateDIDConfig` `additional_signing_key(..)`,
-  `method(..)` and `heartbeat(..)`; `Witnesses::to_hashed`;
-  `Version::V2_0` and `Version::is_supported()`. `create_did` signs a first
-  entry from v1.1 on with every authorization key.
+  `rotate_next_key_hashes`, `upgrade_to` and `heartbeat_missed`;
+  `UpdateDIDConfig` `additional_signing_key(..)`, `method(..)` and
+  `heartbeat(..)`; `Witnesses::to_hashed`;
+  `Version::V2_0` and `Version::is_supported()`. `create_did` signs a v2.0
+  first entry with every authorization key.
 - **gzip.** The resolver asks for gzip-compressed files and decompresses them.
   The size limits apply to the decompressed bytes, so a small response cannot
   expand past them. This adds reqwest's `gzip` feature (`async-compression`,
@@ -67,10 +57,17 @@ listed under *Changed* or *Fixed*.
 
 #### Changed (breaking)
 
-- **`did:webvh:1.1` means a different draft.** 0.11.x implemented didwebvh#324
-  under `experimental-pqc`: `updateKeys`, `did:key` witness ids, and `#<mk>`
-  fragments for ML-DSA. `did:webvh:1.1` logs it wrote are refused.
-  `experimental-pqc` alone no longer accepts `did:webvh:1.1`.
+- **did:webvh v1.1 follows the current text of
+  [didwebvh#324](https://github.com/decentralized-identity/didwebvh/pull/324)**,
+  still under `experimental-pqc`. v1.1 logs that 0.11.x wrote with its own
+  key helpers keep resolving, except where the draft became stricter:
+  - an ML-DSA verification method must be `did:key:u…#vm`. The older
+    `did:key:u…#u…` form is refused;
+  - an ML-DSA key in `updateKeys`, or hashed in `nextKeyHashes`, must be a
+    base64url (`u`) multikey. The base58btc (`z`) form is refused;
+  - an ML-DSA `proofValue` must be base64url;
+  - witnesses added to a DID that had none must approve the entry that adds
+    them.
 - **Response size limits.** `ResolveOptions::max_response_bytes` is replaced by
   `max_log_bytes` (default 20 MiB) and `max_witness_bytes` (default 1 MiB),
   the sizes the drafts require resolvers to accept. The limit was 200 KB for

@@ -7,7 +7,7 @@
  */
 
 use crate::{
-    DIDWebVHError, KeyType, Multibase, Secret,
+    DIDWebVHError, KeyType, Multibase, Secret, Version,
     did_key::generate_did_key,
     witness::{Witness, Witnesses},
 };
@@ -58,25 +58,19 @@ pub(crate) fn prompt_edit_document(current: &Value) -> Result<Value, DIDWebVHErr
 /// Generates a key that signs log entries or witness proofs, returning
 /// `(did:key, secret)`.
 ///
-/// did:webvh v1.0 (`v1_1 == false`): Ed25519. did:webvh v1.1 and later:
-/// the user picks Ed25519, ML-DSA-44 or ML-DSA-65, and the key is encoded as
-/// they require (base64url for ML-DSA) — see
-/// [`crate::did_key::generate_did_key_canonical`].
+/// did:webvh v1.0: Ed25519. did:webvh v1.1 and later: the user picks
+/// Ed25519, ML-DSA-44 or ML-DSA-65.
 pub(crate) fn generate_signing_key(
-    v1_1: bool,
+    version: Version,
     role: &str,
 ) -> Result<(String, Secret), DIDWebVHError> {
-    let key_type = if v1_1 {
+    let key_type = if version.is_v1_1_or_later() {
         prompt_v1_1_key_type(role)?
     } else {
         KeyType::Ed25519
     };
-    let generated = if v1_1 {
-        crate::did_key::generate_did_key_canonical(key_type)
-    } else {
-        generate_did_key(key_type)
-    };
-    generated.map_err(|e| DIDWebVHError::DIDError(format!("Key generation failed: {e}")))
+    generate_did_key(key_type)
+        .map_err(|e| DIDWebVHError::DIDError(format!("Key generation failed: {e}")))
 }
 
 /// The key types did:webvh v1.1 and v2.0 allow for signing.
@@ -103,29 +97,21 @@ fn prompt_v1_1_key_type(_role: &str) -> Result<KeyType, DIDWebVHError> {
     ))
 }
 
-/// The multikey a log entry names a key by: base64url for ML-DSA from v1.1,
-/// base58btc otherwise. (They are the same string for Ed25519.)
-pub(crate) fn public_multikey(key: &Secret, v1_1: bool) -> Result<String, DIDWebVHError> {
-    if v1_1 {
-        key.get_public_multikey().map_err(map_key_err)
-    } else {
-        key.get_public_keymultibase().map_err(map_key_err)
-    }
+/// The multikey a log entry names a key by: base64url for ML-DSA, base58btc
+/// otherwise.
+pub(crate) fn public_multikey(key: &Secret) -> Result<String, DIDWebVHError> {
+    key.get_public_multikey().map_err(map_key_err)
 }
 
 /// The `nextKeyHashes` value for `key`: the hash of [`public_multikey`].
-pub(crate) fn public_multikey_hash(key: &Secret, v1_1: bool) -> Result<String, DIDWebVHError> {
-    if v1_1 {
-        key.get_public_multikey_hash().map_err(map_key_err)
-    } else {
-        key.get_public_keymultibase_hash().map_err(map_key_err)
-    }
+pub(crate) fn public_multikey_hash(key: &Secret) -> Result<String, DIDWebVHError> {
+    key.get_public_multikey_hash().map_err(map_key_err)
 }
 
 /// Prompt the user to generate or import one or more authorization keys.
 ///
 /// Loops until at least one key is added and the user declines to add more.
-pub(crate) fn prompt_keys(v1_1: bool) -> Result<Vec<Secret>, DIDWebVHError> {
+pub(crate) fn prompt_keys(version: Version) -> Result<Vec<Secret>, DIDWebVHError> {
     let mut keys: Vec<Secret> = Vec::new();
     let theme = ColorfulTheme::default();
 
@@ -133,7 +119,7 @@ pub(crate) fn prompt_keys(v1_1: bool) -> Result<Vec<Secret>, DIDWebVHError> {
         if !keys.is_empty() {
             println!("{}", style("Authorization keys so far:").color256(69));
             for k in &keys {
-                println!("\t{}", style(public_multikey(k, v1_1)?).color256(141));
+                println!("\t{}", style(public_multikey(k)?).color256(141));
             }
             if !Confirm::with_theme(&theme)
                 .with_prompt("Add another authorization key?")
@@ -173,15 +159,15 @@ pub(crate) fn prompt_keys(v1_1: bool) -> Result<Vec<Secret>, DIDWebVHError> {
                 .map_err(map_io)?
             {
                 let mut key = Secret::from_multibase(&private, None).map_err(map_key_err)?;
-                if v1_1 {
+                if version.is_v1_1_or_later() {
                     // From v1.1, a proof names the key by its canonical multikey.
-                    let mk = public_multikey(&key, true)?;
+                    let mk = public_multikey(&key)?;
                     key.id = crate::did_key::did_key_verification_method(&mk);
                 }
                 keys.push(key);
             }
         } else {
-            let (did, key) = generate_signing_key(v1_1, "authorization key")?;
+            let (did, key) = generate_signing_key(version, "authorization key")?;
             println!(
                 "{} {}",
                 style("Generated DID:").color256(69),
@@ -190,7 +176,7 @@ pub(crate) fn prompt_keys(v1_1: bool) -> Result<Vec<Secret>, DIDWebVHError> {
             println!(
                 "{} {} {} {}",
                 style("publicKeyMultibase:").color256(69),
-                style(public_multikey(&key, v1_1)?).color256(34),
+                style(public_multikey(&key)?).color256(34),
                 style("privateKeyMultibase:").color256(69),
                 style(key.get_private_keymultibase().map_err(map_key_err)?).color256(214)
             );
@@ -372,10 +358,10 @@ pub(crate) fn prompt_create_key(id: &str) -> Result<(Secret, KeyCapability), DID
 /// Prompt the user to set up witness nodes from scratch.
 ///
 /// Returns the witness configuration and a map of witness DID -> Secret.
-/// From did:webvh v1.1 the configuration names each witness by the hash of its
+/// Under did:webvh v2.0 the configuration names each witness by the hash of its
 /// key.
 pub(crate) fn prompt_witnesses(
-    v1_1: bool,
+    version: Version,
 ) -> Result<(Witnesses, HashMap<String, Secret>), DIDWebVHError> {
     let theme = ColorfulTheme::default();
 
@@ -422,14 +408,14 @@ pub(crate) fn prompt_witnesses(
         .interact()
         .map_err(map_io)?;
 
-    let (witnesses, secrets) = prompt_generate_witness_nodes(threshold, v1_1)?;
+    let (witnesses, secrets) = prompt_generate_witness_nodes(threshold, version)?;
 
     let witnesses = Witnesses::Value {
         threshold,
         witnesses,
     };
     Ok((
-        if v1_1 {
+        if version.is_v2_0_or_later() {
             witnesses.to_hashed()
         } else {
             witnesses
@@ -443,7 +429,7 @@ pub(crate) fn prompt_witnesses(
 /// Used by both fresh witness setup and witness node modification.
 pub(crate) fn prompt_generate_witness_nodes(
     threshold: u32,
-    v1_1: bool,
+    version: Version,
 ) -> Result<(Vec<Witness>, HashMap<String, Secret>), DIDWebVHError> {
     let theme = ColorfulTheme::default();
     let mut witness_nodes = Vec::new();
@@ -456,7 +442,7 @@ pub(crate) fn prompt_generate_witness_nodes(
         .map_err(map_io)?
     {
         for i in 0..=threshold {
-            let (did, key) = generate_signing_key(v1_1, &format!("witness #{i:02}"))?;
+            let (did, key) = generate_signing_key(version, &format!("witness #{i:02}"))?;
             println!(
                 "{} {}",
                 style(format!("Witness #{i:02}:")).color256(69),
@@ -465,7 +451,7 @@ pub(crate) fn prompt_generate_witness_nodes(
             println!(
                 "\t{} {} {} {}",
                 style("publicKeyMultibase:").color256(69),
-                style(public_multikey(&key, v1_1)?).color256(34),
+                style(public_multikey(&key)?).color256(34),
                 style("privateKeyMultibase:").color256(69),
                 style(key.get_private_keymultibase().map_err(map_key_err)?).color256(214)
             );
@@ -515,7 +501,7 @@ pub(crate) fn prompt_generate_witness_nodes(
 /// From did:webvh v1.1 the list authorizes every later entry (there is no
 /// `updateKeys`), so at least one key is required.
 pub(crate) fn prompt_next_key_hashes(
-    v1_1: bool,
+    version: Version,
 ) -> Result<(Vec<Multibase>, Vec<Secret>), DIDWebVHError> {
     println!(
         "{}",
@@ -534,7 +520,7 @@ pub(crate) fn prompt_next_key_hashes(
             .color256(69)
     );
 
-    if v1_1 {
+    if version.is_v2_0_or_later() {
         println!(
             "{}",
             style(
@@ -549,7 +535,7 @@ pub(crate) fn prompt_next_key_hashes(
     let mut secrets: Vec<Secret> = Vec::new();
 
     loop {
-        if (v1_1 && hashes.is_empty())
+        if (version.is_v2_0_or_later() && hashes.is_empty())
             || Confirm::with_theme(&ColorfulTheme::default())
                 .with_prompt(format!(
                     "Generate a pre-rotated key? ({} created so far)",
@@ -559,12 +545,12 @@ pub(crate) fn prompt_next_key_hashes(
                 .interact()
                 .map_err(map_io)?
         {
-            let (_, key) = generate_signing_key(v1_1, "next key")?;
-            let hash = public_multikey_hash(&key, v1_1)?;
+            let (_, key) = generate_signing_key(version, "next key")?;
+            let hash = public_multikey_hash(&key)?;
             println!(
                 "{} {} {} {}\n\t{} {}",
                 style("publicKeyMultibase:").color256(69),
-                style(public_multikey(&key, v1_1)?).color256(34),
+                style(public_multikey(&key)?).color256(34),
                 style("privateKeyMultibase:").color256(69),
                 style(key.get_private_keymultibase().map_err(map_key_err)?).color256(214),
                 style("key hash (published):").color256(69),

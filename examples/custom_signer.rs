@@ -5,7 +5,7 @@
 //!
 //! The `Signer` trait is suite-agnostic — `key_type()` can return any variant
 //! supported by the inner signing backend, including PQC variants under the
-//! `experimental-v1_1` feature. This example picks Ed25519 for concision;
+//! `experimental-pqc` feature. This example picks Ed25519 for concision;
 //! swap the inner backend for a KMS/HSM and return whatever suite it offers.
 
 #[path = "common/suite.rs"]
@@ -15,6 +15,7 @@ use affinidi_data_integrity::DataIntegrityError;
 use clap::Parser;
 use didwebvh_rs::{did_key::generate_did_key, prelude::*};
 use serde_json::json;
+use std::sync::Arc;
 use suite::Suite;
 
 #[derive(Parser, Debug)]
@@ -67,10 +68,11 @@ async fn main() {
     let signer = MyKmsSigner::new(args.key_type);
     let pub_mb = signer.public_key_multibase();
 
-    let (_did, next_key) = generate_did_key(args.key_type.key_type()).unwrap();
     let parameters = Parameters {
+        method: args.key_type.method(),
+        update_keys: Some(Arc::new(vec![Multibase::new(&pub_mb)])),
         portable: Some(true),
-        ..args.key_type.genesis_parameters(&signer.inner, &next_key)
+        ..Default::default()
     };
 
     let did_document = json!({

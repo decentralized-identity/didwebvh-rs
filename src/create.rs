@@ -318,14 +318,14 @@ pub async fn create_did<A: Signer, W: Signer>(
             "At least one authorization key is required".to_string(),
         ));
     }
-    // A did:webvh v1.1 first entry is signed by every authorization key —
-    // they are bound into the SCID. A v1.0 entry is signed by the first; the
+    // A did:webvh v2.0 first entry is signed by every authorization key —
+    // they are bound into the SCID. An earlier one is signed by the first; the
     // others only need to be listed in `updateKeys`.
     let signing_keys: Vec<&dyn Signer> = if config
         .parameters
         .method
         .unwrap_or_default()
-        .is_v1_1_or_later()
+        .is_v2_0_or_later()
     {
         config
             .authorization_keys
@@ -486,7 +486,7 @@ fn build_alias_list(also_known_as: &Value, new_alias: &str) -> Result<Vec<Value>
 ///
 /// For each witness node in the active witnesses configuration, looks up the corresponding
 /// secret in `witness_secrets` (keyed by witness DID) and signs a proof. A
-/// witness identified by the hash of its key (did:webvh v1.1 and v2.0) is also
+/// witness identified by the hash of its key (did:webvh v2.0) is also
 /// matched by the key itself, so the map can stay keyed by DID.
 ///
 /// Returns `Ok(true)` if witness proofs were signed, `Ok(false)` if no witnesses configured.

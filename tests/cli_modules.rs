@@ -281,26 +281,26 @@ mod cli_tests {
         assert!(update_secrets.find_by_public_key(&pk).is_some());
     }
 
-    // ─────────── did:webvh v1.1 ───────────
+    // ─────────── did:webvh v1.1 and v2.0 ───────────
 
-    /// A preconfigured v1.1 create: ML-DSA-65 + Ed25519 creators, an ML-DSA-44
-    /// next key. No updateKeys; the next key's secret is found by the hash
-    /// the log commits to.
-    #[cfg(feature = "experimental-v1_1")]
+    /// A preconfigured v1.1 create: ML-DSA-65 + Ed25519 update keys, an
+    /// ML-DSA-44 next key. No version is given: the ML-DSA key needs v1.1. The
+    /// next key's secret is found by the hash the log commits to.
+    #[cfg(feature = "experimental-pqc")]
     #[tokio::test]
     async fn create_v1_1_did_preconfigured() {
-        use didwebvh_rs::{
-            Version,
-            prelude::{KeyType, generate_did_key_canonical},
-        };
+        use didwebvh_rs::prelude::{KeyType, generate_did_key_canonical};
 
         let (_, pq) = generate_did_key_canonical(KeyType::MlDsa65).unwrap();
         let (_, ed) = generate_did_key_canonical(KeyType::Ed25519).unwrap();
         let (_, next) = generate_did_key_canonical(KeyType::MlDsa44).unwrap();
+        let update_keys = json!([
+            pq.get_public_multikey().unwrap(),
+            ed.get_public_multikey().unwrap()
+        ]);
         let next_hash = next.get_public_multikey_hash().unwrap();
 
         let config = InteractiveCreateConfig::builder()
-            .method(Version::V1_1)
             .address("https://example.com/v11/")
             .authorization_keys(vec![pq, ed])
             .verification_method(VerificationMethodInput {
@@ -325,9 +325,9 @@ mod cli_tests {
             .expect("v1.1 create");
         let entry = serde_json::to_value(result.log_entry()).unwrap();
         assert_eq!(entry["parameters"]["method"], "did:webvh:1.1");
-        assert!(entry["parameters"].get("updateKeys").is_none());
+        assert_eq!(entry["parameters"]["updateKeys"], update_keys);
         assert_eq!(entry["parameters"]["nextKeyHashes"], json!([next_hash]));
-        assert_eq!(entry["proof"].as_array().unwrap().len(), 2);
+        assert_eq!(entry["proof"][0]["cryptosuite"], "mldsa65-jcs-2024");
 
         let mut secrets = UpdateSecrets::default();
         for k in result.next_key_secrets() {
@@ -342,13 +342,13 @@ mod cli_tests {
         assert_eq!(found.id, format!("did:key:{mk}#vm"));
     }
 
-    /// A v1.1 DID cannot be created without a next key.
-    #[cfg(feature = "experimental-v1_1")]
+    /// A v2.0 DID cannot be created without a next key.
+    #[cfg(feature = "experimental-v2_0")]
     #[tokio::test]
-    async fn create_v1_1_did_requires_next_keys() {
+    async fn create_v2_0_did_requires_next_keys() {
         use didwebvh_rs::Version;
         let config = InteractiveCreateConfig::builder()
-            .method(Version::V1_1)
+            .method(Version::V2_0)
             .address("https://example.com/")
             .authorization_key(generate_signing_key())
             .verification_method(VerificationMethodInput {

@@ -1,6 +1,5 @@
-//! The signing-key and witness rules did:webvh v1.1 and v2.0 (drafts) share,
-//! run once for each by `tests/v1_1.rs` and `tests/v2_0.rs`, which set
-//! `VERSION`.
+//! The signing-key and witness rules of did:webvh v2.0 (draft), run by
+//! `tests/v2_0.rs`, which sets `VERSION`.
 //!
 //! Every positive test round-trips the log through its JSON Lines form and
 //! the resolver (`parse_log_entries` + `validate`), so the writer and the
@@ -10,7 +9,7 @@
 //! entry is the only way to reach the resolver's check.
 //!
 //! The numbered spec examples refer to §"Verification examples" in
-//! decentralized-identity/didwebvh PR #325.
+//! decentralized-identity/didwebvh PR #316.
 
 use std::{
     sync::Arc,
@@ -84,7 +83,7 @@ pub fn signers<'a>(keys: &[&'a Secret]) -> Vec<&'a dyn Signer> {
     keys.iter().map(|k| *k as &dyn Signer).collect()
 }
 
-/// A v1.1 DID created by `creators`, committing to `next`.
+/// A v2.0 DID created by `creators`, committing to `next`.
 pub async fn genesis(base: SystemTime, creators: &[&Secret], next: &[&Secret]) -> DIDWebVHState {
     let mut state = DIDWebVHState::default();
     state
@@ -196,7 +195,7 @@ pub async fn sign_all(entry: &mut LogEntry, keys: &[(&Secret, CryptoSuite)]) {
     }
 }
 
-/// Hand-builds a v1.1 first entry whose SCID uses `scid_version_id` as the
+/// Hand-builds a v2.0 first entry whose SCID uses `scid_version_id` as the
 /// `versionId` input, signed by `keys`.
 pub async fn forge_genesis(
     time: SystemTime,
@@ -242,7 +241,7 @@ pub fn line(entry: &LogEntry) -> String {
 // Create, update, resolve
 // ---------------------------------------------------------------------------
 
-/// An Ed25519 v1.1 DID: no `updateKeys`, `nextKeyHashes` required, the
+/// An Ed25519 v2.0 DID: no `updateKeys`, `nextKeyHashes` required, the
 /// creator's key bound into the SCID, the next key authorized by hash.
 #[tokio::test]
 async fn ed25519_create_update_resolve() {
@@ -289,7 +288,7 @@ async fn ed25519_create_update_resolve() {
     );
 }
 
-/// The writer refuses `updateKeys` under v1.1, and a first entry without
+/// The writer refuses `updateKeys` under v2.0, and a first entry without
 /// `nextKeyHashes`.
 #[tokio::test]
 async fn writer_refuses_update_keys_and_missing_next_key_hashes() {
@@ -499,7 +498,7 @@ async fn post_quantum_ratchet() {
     );
 }
 
-/// `updateKeys` in a v1.1 entry is refused when the log is read.
+/// `updateKeys` in a v2.0 entry is refused when the log is read.
 #[tokio::test]
 async fn resolver_refuses_update_keys() {
     let base = base();
@@ -635,7 +634,7 @@ async fn empty_next_key_hashes_stops_updates() {
     );
 }
 
-/// A v1.1 DID cannot go back to v1.0.
+/// A v2.0 DID cannot go back to v1.0.
 #[tokio::test]
 async fn downgrade_is_refused() {
     let base = base();
@@ -671,9 +670,9 @@ async fn downgrade_is_refused() {
     );
 }
 
-/// Deactivating a v1.1 DID sets `nextKeyHashes: []`.
+/// Deactivating a v2.0 DID sets `nextKeyHashes: []`.
 #[tokio::test]
-async fn deactivate_v1_1() {
+async fn deactivate_v2_0() {
     let base = base();
     let k1 = key(KeyType::Ed25519);
     let k2 = key(KeyType::Ed25519);
@@ -851,9 +850,9 @@ async fn resolver_refuses_unauthorized_upgrade() {
 // Witnesses and v1.0 strictness in this build
 // ---------------------------------------------------------------------------
 
-/// A v1.1 DID witnessed by an ML-DSA-44 witness (base64url did:key).
+/// A v2.0 DID witnessed by an ML-DSA-44 witness (base64url did:key).
 #[tokio::test]
-async fn ml_dsa_witness_on_v1_1() {
+async fn ml_dsa_witness_on_v2_0() {
     let base = base();
     let k1 = key(KeyType::Ed25519);
     let next = key(KeyType::Ed25519);
@@ -895,7 +894,7 @@ async fn ml_dsa_witness_on_v1_1() {
     resolved.set_witness_proofs(proofs);
     resolved
         .validate()
-        .expect("ML-DSA witness proof accepted under v1.1")
+        .expect("ML-DSA witness proof accepted under v2.0")
         .assert_complete()
         .unwrap();
 }
@@ -1037,7 +1036,7 @@ async fn stopped_v1_0_did_cannot_be_upgraded() {
     assert!(resolve(&format!("{}\n{}", jsonl(&state), line(&bad))).is_err());
 }
 
-/// The v1.1 schema: `nextKeyHashes` items are unique.
+/// The v2.0 schema: `nextKeyHashes` items are unique.
 #[tokio::test]
 async fn duplicate_next_key_hashes_refused() {
     let k1 = key(KeyType::Ed25519);
@@ -1056,7 +1055,7 @@ async fn duplicate_next_key_hashes_refused() {
 // ---------------------------------------------------------------------------
 
 /// The same key as `key`, with its verification method in the long form
-/// `did:key:<mk>#<mk>`, which earlier v1.1 drafts used for every key type.
+/// `did:key:<mk>#<mk>`, which earlier drafts used for every key type.
 fn long_form(key: &Secret) -> Secret {
     let mut k = key.clone();
     let mk = mk(&k);
@@ -1259,7 +1258,7 @@ fn to_base58_proof_value(proof: &mut Value) {
     proof["proofValue"] = json!(affinidi_encoding::encode_base58btc(&bytes));
 }
 
-/// v1.1 requires each suite's own proofValue encoding: base64url for
+/// v2.0 requires each suite's own proofValue encoding: base64url for
 /// ML-DSA. A base58btc ML-DSA proof (with a valid signature) is refused.
 #[tokio::test]
 async fn base58_ml_dsa_proof_value_is_refused() {
@@ -1721,7 +1720,7 @@ async fn metadata_reports_a_stopped_did() {
     let base = base();
     let (k1, k2) = (key(KeyType::Ed25519), key(KeyType::Ed25519));
 
-    // v1.1: nextKeyHashes [] stops updates.
+    // v2.0: nextKeyHashes [] stops updates.
     let mut state = genesis(base, &[&k1], &[&k2]).await;
     let meta = resolved_metadata(&state).await;
     assert!(meta.updatable);

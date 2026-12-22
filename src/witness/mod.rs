@@ -195,11 +195,11 @@ impl Witnesses {
     }
 
     /// [`Self::validate`], and the form each `id` takes in a list set by an
-    /// entry of `version`: a `did:key` under v1.0, the hash of the witness's
-    /// multikey from v1.1 on.
+    /// entry of `version`: a `did:key` under v1.0 and v1.1, the hash of the
+    /// witness's multikey under v2.0.
     pub(crate) fn validate_for(&self, version: Version) -> Result<(), DIDWebVHError> {
         self.validate()?;
-        let hashed = version.is_v1_1_or_later();
+        let hashed = version.is_v2_0_or_later();
         for witness in self.witnesses().into_iter().flatten() {
             if witness.is_hashed() != hashed {
                 // An ML-DSA did:key is thousands of characters long.
@@ -221,7 +221,7 @@ impl Witnesses {
     }
 
     /// This configuration with every witness identified by the hash of its
-    /// multikey, as a `witness` parameter set in a did:webvh v1.1 or v2.0
+    /// multikey, as a `witness` parameter set in a did:webvh v2.0
     /// entry requires.
     #[must_use]
     pub fn to_hashed(&self) -> Witnesses {
@@ -261,14 +261,14 @@ impl Witnesses {
 
 /// Single Witness Node
 ///
-/// In a list set under didwebvh 1.0 the `id` of a witness MUST be a `did:key`
+/// In a list set under didwebvh 1.0 or 1.1 the `id` of a witness MUST be a `did:key`
 /// identifier (e.g. `did:key:z6Mk...`), NOT a bare multibase key. To guarantee
 /// spec-compliant output regardless of how a caller constructs the value, the
 /// `id` is canonicalized to `did:key:` form on both serialization and
 /// deserialization (see the hand-written [`Serialize`]/[`Deserialize`] impls
 /// below). Use [`Witness::new`] to build one with the same canonicalization.
 ///
-/// In a list set under didwebvh 1.1 or 2.0 (drafts) the `id` is instead the
+/// In a list set under didwebvh 2.0 (draft) the `id` is instead the
 /// hash of the witness's multikey (`Qm...`), which is kept as is.
 ///
 /// Canonicalization is a no-op for an already-`did:key:` id, so logs produced
@@ -278,7 +278,7 @@ impl Witnesses {
 #[cfg_attr(feature = "arbitrary", derive(arbitrary::Arbitrary))]
 pub struct Witness {
     /// `did:key` identifier of this witness node, or the hash of its multikey
-    /// (didwebvh 1.1 and 2.0).
+    /// (didwebvh 2.0).
     pub id: Multibase,
 }
 
@@ -292,7 +292,7 @@ impl Display for Witness {
 ///
 /// A bare multibase key (`z6Mk...`) gets the `did:key:` prefix prepended; an
 /// id that already starts with `did:key:`, or that is the hash of a multikey
-/// (`Qm...`, didwebvh 1.1 and 2.0), is returned unchanged.
+/// (`Qm...`, didwebvh 2.0), is returned unchanged.
 fn canonicalize_witness_id(id: &str) -> String {
     if id.starts_with("did:key:") || key_auth::is_key_hash(id) {
         id.to_string()
@@ -339,12 +339,12 @@ impl Witness {
     }
 
     /// Is this witness identified by the hash of its multikey, as didwebvh
-    /// 1.1 and 2.0 require, rather than by its `did:key`?
+    /// 2.0 requires, rather than by its `did:key`?
     pub fn is_hashed(&self) -> bool {
         key_auth::is_key_hash(self.id.as_str())
     }
 
-    /// The hash of this witness's multikey: its didwebvh 1.1 / 2.0 `id`.
+    /// The hash of this witness's multikey: its didwebvh 2.0 `id`.
     pub fn key_hash(&self) -> String {
         if self.is_hashed() {
             return self.id.as_str().to_string();
@@ -356,7 +356,7 @@ impl Witness {
 
     /// Does this witness's `id` name `multikey`, the key of a proof on a
     /// didwebvh 1.1+ entry? A hash `id` must be the key's hash; a `did:key`
-    /// `id` (from a list set under 1.0) must contain exactly that multikey.
+    /// `id` (a list set under 1.0 or 1.1) must contain exactly that multikey.
     pub(crate) fn names_key(&self, multikey: &str) -> bool {
         if self.is_hashed() {
             key_auth::key_hash(multikey) == self.id.as_str()
@@ -410,8 +410,8 @@ impl WitnessesBuilder {
         self
     }
 
-    /// Add a single witness by its key identifier: a key, or for didwebvh 1.1
-    /// and 2.0 the hash of its multikey.
+    /// Add a single witness by its key identifier: a key, or for didwebvh
+    /// 2.0 the hash of its multikey.
     ///
     /// The id is canonicalized to `did:key:` form (a bare multibase key gets
     /// the `did:key:` prefix prepended).

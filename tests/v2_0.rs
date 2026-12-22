@@ -11,7 +11,7 @@ use std::{
 
 use affinidi_data_integrity::{DataIntegrityProof, SignOptions, crypto_suites::CryptoSuite};
 use didwebvh_rs::{
-    DIDWebVHError, DIDWebVHState, Version,
+    DIDWebVHError, DIDWebVHState, Multibase, Version,
     log_entry::{LogEntry, LogEntryMethods, MetaData},
     parameters::Parameters,
     prelude::{KeyType, Secret},
@@ -635,45 +635,68 @@ async fn witness_proof_limit() {
 // Upgrading
 // ---------------------------------------------------------------------------
 
-/// v1.0 to v1.1 to v2.0: the entry that starts v2.0 repeats the document, and
-/// a used key stays used.
-#[cfg(feature = "experimental-v1_1")]
+/// v1.0 to v1.1 to v2.0. v1.1 keeps `updateKeys`, which authorize the entry
+/// that starts v2.0; that entry repeats the document, drops `updateKeys` and
+/// must set `nextKeyHashes`. Every key v1.1 listed is a used key, and the
+/// post-quantum rule carries over.
 #[tokio::test]
 async fn upgrade_through_v1_1() {
     let base = base();
-    let (k1, k2, k3) = (
-        key(KeyType::Ed25519),
+    let (ed, pq, next, next_ed) = (
         key(KeyType::Ed25519),
         key(KeyType::MlDsa44),
+        key(KeyType::MlDsa65),
+        key(KeyType::Ed25519),
     );
-    let mut state = v1_0_genesis(base, &k1, None).await;
-    append(
-        &mut state,
-        1,
-        base,
-        |p| {
-            p.method = Some(Version::V1_1);
+    let mut state = v1_0_genesis(base, &ed, None).await;
+    let both = Arc::new(vec![
+        Multibase::new(ed.get_public_multikey().unwrap()),
+        Multibase::new(pq.get_public_multikey().unwrap()),
+    ]);
+    let to_v1_1 = |p: &mut Parameters| {
+        p.method = Some(Version::V1_1);
+        p.update_keys = Some(both.clone());
+    };
+    append(&mut state, 1, base, to_v1_1, &[&ed]).await.unwrap();
+    append(&mut state, 2, base, |_| {}, &[&pq]).await.unwrap();
+
+    let upgrade = |next: Option<Arc<Vec<Multibase>>>| {
+        move |p: &mut Parameters| {
+            p.method = Some(VERSION);
             p.update_keys = None;
-            p.next_key_hashes = hashes(&[&k2, &k3]);
-        },
-        &[&k1],
-    )
-    .await
-    .unwrap();
-    let reuse = |p: &mut Parameters| {
-        p.method = Some(VERSION);
-        p.next_key_hashes = hashes(&[&k1]);
+            p.next_key_hashes = next;
+        }
     };
     assert_err_contains(
-        append(&mut state, 2, base, reuse, &[&k2]).await,
+        append(&mut state, 3, base, upgrade(None), &[&pq]).await,
+        "must set nextKeyHashes",
+    );
+    assert_err_contains(
+        append(&mut state, 3, base, upgrade(hashes(&[&ed])), &[&pq]).await,
         "already been used",
     );
-    let upgrade = |p: &mut Parameters| p.method = Some(VERSION);
-    append(&mut state, 2, base, upgrade, &[&k2]).await.unwrap();
-    append(&mut state, 3, base, |_| {}, &[&k3]).await.unwrap();
+    assert_err_contains(
+        append(&mut state, 3, base, upgrade(hashes(&[&next])), &[&next]).await,
+        "not in the active updateKeys",
+    );
+    assert_err_contains(
+        append(&mut state, 3, base, upgrade(hashes(&[&next])), &[&ed]).await,
+        "post-quantum",
+    );
+    let committed = hashes(&[&next, &next_ed]);
+    append(&mut state, 3, base, upgrade(committed), &[&pq])
+        .await
+        .unwrap();
+    assert_err_contains(
+        append(&mut state, 4, base, |_| {}, &[&next_ed]).await,
+        "post-quantum",
+    );
+    append(&mut state, 4, base, |_| {}, &[&next]).await.unwrap();
     let log = jsonl(&state);
-    assert!(log.lines().nth(2).unwrap().contains("\"state\""));
-    assert!(!log.lines().nth(3).unwrap().contains("\"state\""));
+    let entry = |n: usize| -> Value { serde_json::from_str(log.lines().nth(n).unwrap()).unwrap() };
+    assert!(entry(3)["parameters"].get("updateKeys").is_none());
+    assert!(entry(3).get("state").is_some());
+    assert!(entry(4).get("state").is_none());
 
     let resolved = resolve(&log).expect("resolves");
     let versions: Vec<Version> = resolved
@@ -681,7 +704,59 @@ async fn upgrade_through_v1_1() {
         .iter()
         .map(|e| e.log_entry.get_webvh_version())
         .collect();
-    assert_eq!(versions, [Version::V1_0, Version::V1_1, VERSION, VERSION]);
+    assert_eq!(
+        versions,
+        [
+            Version::V1_0,
+            Version::V1_1,
+            Version::V1_1,
+            VERSION,
+            VERSION
+        ]
+    );
+}
+
+/// A v1.1 DID's `did:key` witnesses stay in effect after the upgrade to v2.0,
+/// though a list set in a v2.0 entry must name them by hash.
+#[tokio::test]
+async fn upgrade_from_v1_1_keeps_its_witnesses() {
+    let base = base();
+    let (pq, next, wit) = (
+        key(KeyType::MlDsa44),
+        key(KeyType::MlDsa44),
+        key(KeyType::MlDsa44),
+    );
+    let did_key = format!("did:key:{}", wit.get_public_multikey().unwrap());
+    let mut state = DIDWebVHState::default();
+    let params = Parameters {
+        method: Some(Version::V1_1),
+        update_keys: Some(Arc::new(vec![Multibase::new(
+            pq.get_public_multikey().unwrap(),
+        )])),
+        witness: Some(Arc::new(Witnesses::Value {
+            threshold: 1,
+            witnesses: vec![Witness::new(&did_key)],
+        })),
+        ..Default::default()
+    };
+    state
+        .create_log_entry(Some(at(base, 0)), &doc(), &params, &pq)
+        .await
+        .unwrap();
+    state
+        .upgrade_to(VERSION, Some(vec![hash(&next)]), &[&pq])
+        .await
+        .unwrap();
+    let log = jsonl(&state);
+    let version_id = state.log_entries()[1].get_version_id().to_string();
+    let proof =
+        DataIntegrityProof::sign(&json!({"versionId": version_id}), &wit, SignOptions::new())
+            .await
+            .unwrap();
+    let file = json!([{"versionId": version_id, "proof": [proof]}]);
+    let resolved = resolve_witnessed(&log, &file).expect("resolves");
+    assert_eq!(resolved.log_entries().len(), 2);
+    assert_err_contains(resolve_witnessed(&log, &json!([])), "threshold");
 }
 
 /// The high-level update API: an upgrade that also sets the heartbeat, then a

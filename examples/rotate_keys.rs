@@ -4,7 +4,7 @@
 //! updates must be signed with the new key.
 //!
 //! Run with: `cargo run --example rotate_keys`
-//! Try PQC: `cargo run --example rotate_keys --features experimental-v1_1 -- --key-type ml-dsa-44`
+//! Try PQC: `cargo run --example rotate_keys --features experimental-pqc -- --key-type ml-dsa-44`
 
 #[path = "common/suite.rs"]
 mod suite;
@@ -12,6 +12,7 @@ mod suite;
 use clap::Parser;
 use didwebvh_rs::{did_key::generate_did_key, prelude::*};
 use serde_json::json;
+use std::sync::Arc;
 
 use suite::Suite;
 
@@ -34,11 +35,6 @@ async fn main() {
     let (_did, signing_key) = generate_did_key(kt).unwrap();
     let pk = signing_key.get_public_multikey().unwrap();
 
-    // did:webvh 1.1 (post-quantum suites) commits to the next signer up front;
-    // 1.0 keeps signing with the same key.
-    let (_did, next_key) = generate_did_key(args.key_type.key_type()).unwrap();
-    let parameters = args.key_type.genesis_parameters(&signing_key, &next_key);
-
     // Create the DID
     let create_config = CreateDIDConfig::builder()
         .address("https://example.com/")
@@ -55,7 +51,11 @@ async fn main() {
             "authentication": ["{DID}#key-0"],
             "assertionMethod": ["{DID}#key-0"],
         }))
-        .parameters(parameters.clone())
+        .parameters(Parameters {
+            method: args.key_type.method(),
+            update_keys: Some(Arc::new(vec![Multibase::new(pk)])),
+            ..Default::default()
+        })
         .build()
         .expect("Failed to build create config");
 
@@ -70,7 +70,13 @@ async fn main() {
         .create_log_entry(
             None,
             create_result.log_entry().get_state(),
-            &parameters,
+            &Parameters {
+                method: args.key_type.method(),
+                update_keys: Some(Arc::new(vec![Multibase::new(
+                    signing_key.get_public_multikey().unwrap(),
+                )])),
+                ..Default::default()
+            },
             &signing_key,
         )
         .await
@@ -81,19 +87,12 @@ async fn main() {
     let new_pk = new_key.get_public_multikey().unwrap();
 
     // Rotate keys using update_did()
-    let update_signer = args.key_type.second_signer(signing_key, next_key);
-    let update = UpdateDIDConfig::builder()
+    let update_config = UpdateDIDConfig::builder()
         .state(state)
-        .signing_key(update_signer);
-    // 1.0 names the new key; 1.1 commits to its hash.
-    let update = if args.key_type.method().is_v1_1_or_later() {
-        update.next_key_hashes(vec![Multibase::new(
-            new_key.get_public_multikey_hash().unwrap(),
-        )])
-    } else {
-        update.update_keys(vec![Multibase::new(new_pk.clone())])
-    };
-    let update_config = update.build().expect("Failed to build update config");
+        .signing_key(signing_key)
+        .update_keys(vec![Multibase::new(new_pk.clone())])
+        .build()
+        .expect("Failed to build update config");
 
     let result = update_did(update_config)
         .await

@@ -98,9 +98,9 @@ pub struct Parameters {
     pub active_witness: Option<Arc<Witnesses>>,
 
     /// The keys the DID has used up to and including this entry. Their
-    /// hashes may not appear in a later v1.1 or v2.0 `nextKeyHashes`.
-    /// Populated during validation, only when built with `experimental-v1_1`
-    /// or `experimental-v2_0`.
+    /// hashes may not appear in a later v2.0 `nextKeyHashes`.
+    /// Populated during validation, only when built with
+    /// `experimental-v2_0`.
     #[serde(skip)]
     #[cfg_attr(feature = "arbitrary", arbitrary(default))]
     pub key_history: KeyHistory,
@@ -190,8 +190,8 @@ impl Parameters {
             diff.heartbeat = self.heartbeat.clone();
         }
 
-        // did:webvh v1.1 and later have no updateKeys and no pre-rotation mode.
-        if version.is_v1_1_or_later() {
+        // did:webvh v2.0 has no updateKeys and no pre-rotation mode.
+        if version.is_v2_0_or_later() {
             if self.update_keys.is_some() {
                 return Err(DIDWebVHError::parameter(
                     "updateKeys",
@@ -201,7 +201,7 @@ impl Parameters {
                     ),
                 ));
             }
-            return self.diff_v1_1_tail(old_params, diff);
+            return self.diff_v2_0_tail(old_params, diff);
         }
 
         // updateKeys may have changed
@@ -270,10 +270,10 @@ impl Parameters {
         Ok(diff)
     }
 
-    /// The rest of [`Self::diff`] for a did:webvh v1.1 or v2.0 entry: no
-    /// `updateKeys`, and none of v1.0's pre-rotation rules (deactivation is
+    /// The rest of [`Self::diff`] for a did:webvh v2.0 entry: no
+    /// `updateKeys`, and none of the earlier versions' pre-rotation rules (deactivation is
     /// allowed whatever `nextKeyHashes` holds).
-    fn diff_v1_1_tail(
+    fn diff_v2_0_tail(
         &self,
         old_params: &Parameters,
         mut diff: Parameters,
@@ -430,8 +430,8 @@ impl Parameters {
             new_parameters.post_quantum_proof_seen = previous.post_quantum_proof_seen;
         }
 
-        if method.is_v1_1_or_later() {
-            self.validate_keys_v1_1(method, previous, &mut new_parameters)?;
+        if method.is_v2_0_or_later() {
+            self.validate_keys_v2_0(method, previous, &mut new_parameters)?;
         } else {
             // Validate and process nextKeyHashes
             match &self.next_key_hashes {
@@ -494,7 +494,7 @@ impl Parameters {
                             // If empty, turn off updateKeys. This entry is still
                             // authorized by the previous keys, but
                             // `active_update_keys` is forward-looking: no key may
-                            // sign a later entry (didwebvh 1.0; and v1.1
+                            // sign a later entry (didwebvh 1.0; and v2.0
                             // §Upgrading: such a DID "cannot be upgraded").
                             new_parameters.update_keys = Some(Arc::new(Vec::new()));
                             new_parameters.active_update_keys = Arc::new(Vec::new());
@@ -574,7 +574,7 @@ impl Parameters {
                     ));
                 }
             }
-        } // end v1.0 key rules
+        } // end v1.0 and v1.1 key rules
 
         // Check Portability
         if let Some(portable) = self.portable {
@@ -753,8 +753,8 @@ impl Parameters {
             .deadline(version_time)
     }
 
-    /// The did:webvh v1.1 and v2.0 key rules for an entry's parameters (§Authorized
-    /// Keys, §Upgrading from v1.0):
+    /// The did:webvh v2.0 key rules for an entry's parameters (§Authorized
+    /// Keys, §Upgrading):
     ///
     /// - `updateKeys` is not allowed;
     /// - `nextKeyHashes` items are unique, and hashes of the permitted form;
@@ -762,13 +762,13 @@ impl Parameters {
     ///   bound into the SCID, checked when its proofs are verified);
     /// - a later entry may omit `nextKeyHashes`, and the previous value stays
     ///   in effect; `[]` stops further updates;
-    /// - the entry that upgrades a v1.0 DID that was not using pre-rotation
+    /// - the entry that upgrades a DID that was not using pre-rotation
     ///   must set a non-empty `nextKeyHashes`, or no key could sign again.
     ///
     /// The checks that need the entry's signing keys (authorization, used
     /// keys, the post-quantum ratchet) run in [`Self::record_proof_keys`] and
     /// when the proofs are verified.
-    fn validate_keys_v1_1(
+    fn validate_keys_v2_0(
         &self,
         version: Version,
         previous: Option<&Parameters>,
@@ -811,14 +811,14 @@ impl Parameters {
             return Ok(());
         };
 
-        let upgrading = !previous.method.unwrap_or_default().is_v1_1_or_later();
+        let upgrading = !previous.method.unwrap_or_default().is_v2_0_or_later();
         let needs_new_hashes = upgrading && !previous.pre_rotation_active;
         match &self.next_key_hashes {
             Some(next_key_hashes) => {
                 if needs_new_hashes && next_key_hashes.is_empty() {
                     return Err(DIDWebVHError::ParametersError(format!(
                         "the entry upgrading a DID to {version} must set a non-empty \
-                         nextKeyHashes when v1.0 pre-rotation was not active"
+                         nextKeyHashes when pre-rotation was not active"
                     )));
                 }
                 new_parameters.next_key_hashes = Some(next_key_hashes.clone());
@@ -827,7 +827,7 @@ impl Parameters {
                 if needs_new_hashes {
                     return Err(DIDWebVHError::ParametersError(format!(
                         "the entry upgrading a DID to {version} must set nextKeyHashes \
-                         when v1.0 pre-rotation was not active"
+                         when pre-rotation was not active"
                     )));
                 }
                 // Carried forward from `previous` at the top of `validate`.
@@ -838,36 +838,34 @@ impl Parameters {
 
     /// Whether any key could sign a later entry, for *validated* parameters
     /// (from [`Self::validate`]). `false` once the DID is deactivated, or
-    /// when no key is authorized: from v1.1 on, an empty `nextKeyHashes`; under
-    /// v1.0 an empty `updateKeys` with pre-rotation off.
+    /// when no key is authorized: under v2.0, an empty `nextKeyHashes`; under
+    /// v1.0 and v1.1 an empty `updateKeys` with pre-rotation off.
     pub fn is_updatable(&self) -> bool {
         if self.deactivated == Some(true) {
             return false;
         }
-        if self.method.unwrap_or_default().is_v1_1_or_later() {
+        if self.method.unwrap_or_default().is_v2_0_or_later() {
             self.next_key_hashes.as_ref().is_some_and(|h| !h.is_empty())
         } else {
             self.pre_rotation_active || !self.active_update_keys.is_empty()
         }
     }
 
-    /// Records the keys that signed an entry and enforces the v1.1+ rules that
+    /// Records the keys that signed an entry and enforces the draft rules that
     /// depend on them. Call on the entry's *validated* parameters (`self`,
     /// from [`Self::validate`]), with the entry's own parameters as written
     /// (`entry`), the canonical multikeys of its signing keys, and whether
     /// any of its proofs uses a post-quantum cryptosuite.
     ///
     /// - The signing keys become used and revealed keys. A used key is also
-    ///   every key in a v1.0
-    ///   entry's `updateKeys` (§Upgrading: "Every key in the updateKeys of
-    ///   any v1.0 entry is a used key").
-    /// - An entry that sets `nextKeyHashes` may not include the hash of a
+    ///   every key in a v1.0 or v1.1 entry's `updateKeys` (v2.0 §Upgrading:
+    ///   "Every key in the updateKeys of any v1.0 entry is a used key").
+    /// - A v2.0 entry that sets `nextKeyHashes` may not include the hash of a
     ///   used key — including one that signs this entry.
-    /// - Once an entry has had a post-quantum proof, every later entry
-    ///   must have one.
+    /// - v1.1 and v2.0: once an entry has had a post-quantum proof, every
+    ///   later entry must have one.
     ///
-    /// A no-op without the `experimental-v1_1` or `experimental-v2_0`
-    /// feature: only v1.0 entries can be processed then, and their processing
+    /// A no-op without the `experimental-pqc` feature: only v1.0 entries can be processed then, and their processing
     /// is left exactly as it was.
     pub(crate) fn record_proof_keys(
         &mut self,
@@ -875,40 +873,12 @@ impl Parameters {
         signing_keys: &[String],
         has_post_quantum_proof: bool,
     ) -> Result<(), DIDWebVHError> {
-        if !cfg!(any(
-            feature = "experimental-v1_1",
-            feature = "experimental-v2_0"
-        )) {
+        if !cfg!(feature = "experimental-pqc") {
             return Ok(());
         }
-        let v1_1 = self.method.unwrap_or_default().is_v1_1_or_later();
+        let method = self.method.unwrap_or_default();
 
-        let signers = signing_keys
-            .iter()
-            .map(|key| (key_auth::key_hash(key), Some(key.clone())));
-        let update_keys = entry
-            .update_keys
-            .iter()
-            .filter(|_| !v1_1)
-            .flat_map(|keys| keys.iter())
-            .map(|key| {
-                let multikey = key_auth::canonical_or_raw(key.as_str());
-                (key_auth::key_hash(&multikey), None)
-            });
-        let used = self.key_history.with(signers.chain(update_keys));
-
-        if v1_1
-            && let Some(next_key_hashes) = &entry.next_key_hashes
-            && let Some(reused) = next_key_hashes.iter().find(|h| used.is_used(h.as_str()))
-        {
-            return Err(DIDWebVHError::ValidationError(format!(
-                "nextKeyHashes contains {reused}, the hash of a key that has already been \
-                 used (signed an entry, or was listed in a v1.0 updateKeys); a used key \
-                 cannot be committed again"
-            )));
-        }
-
-        if v1_1 && self.post_quantum_proof_seen && !has_post_quantum_proof {
+        if method.is_v1_1_or_later() && self.post_quantum_proof_seen && !has_post_quantum_proof {
             return Err(DIDWebVHError::ValidationError(
                 "an earlier entry had a post-quantum proof, so this entry must have at least \
                  one proof using a post-quantum cryptosuite"
@@ -916,6 +886,37 @@ impl Parameters {
             ));
         }
         self.post_quantum_proof_seen |= has_post_quantum_proof;
+
+        // Only v2.0 entries look at the used keys.
+        if !Version::V2_0.is_supported() {
+            return Ok(());
+        }
+        let v2_0 = method.is_v2_0_or_later();
+        let signers = signing_keys
+            .iter()
+            .map(|key| (key_auth::key_hash(key), Some(key.clone())));
+        let update_keys = entry
+            .update_keys
+            .iter()
+            .filter(|_| !v2_0)
+            .flat_map(|keys| keys.iter())
+            .map(|key| {
+                let multikey = key_auth::canonical_or_raw(key.as_str());
+                (key_auth::key_hash(&multikey), None)
+            });
+        let used = self.key_history.with(signers.chain(update_keys));
+
+        if v2_0
+            && let Some(next_key_hashes) = &entry.next_key_hashes
+            && let Some(reused) = next_key_hashes.iter().find(|h| used.is_used(h.as_str()))
+        {
+            return Err(DIDWebVHError::ValidationError(format!(
+                "nextKeyHashes contains {reused}, the hash of a key that has already been \
+                 used (signed an entry, or was listed in updateKeys); a used key \
+                 cannot be committed again"
+            )));
+        }
+
         self.key_history = used;
         Ok(())
     }

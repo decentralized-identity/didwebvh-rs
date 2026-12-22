@@ -6,11 +6,11 @@
 //! Run with: `cargo run --example create`
 //!
 //! Try a different cryptographic suite — classical always-on, PQC under
-//! the `experimental-v1_1` feature:
+//! the `experimental-pqc` feature:
 //!
 //! ```text
 //! cargo run --example create -- --key-type p-256
-//! cargo run --example create --features experimental-v1_1 -- --key-type ml-dsa-44
+//! cargo run --example create --features experimental-pqc -- --key-type ml-dsa-44
 //! ```
 
 #[path = "common/suite.rs"]
@@ -19,6 +19,7 @@ mod suite;
 use clap::Parser;
 use didwebvh_rs::{did_key::generate_did_key, prelude::*};
 use serde_json::json;
+use std::sync::Arc;
 
 use suite::Suite;
 
@@ -37,14 +38,14 @@ async fn main() {
     // Generate a signing key with the required did:key ID format
     let (_did, signing_key) = generate_did_key(args.key_type.key_type()).unwrap();
 
-    // The key that signs the next update. did:webvh 1.1 commits to it now;
-    // under 1.0 (Ed25519) this example doesn't pre-rotate, so it goes unused.
-    let (_did, next_key) = generate_did_key(args.key_type.key_type()).unwrap();
-
-    // Build parameters — these control who can modify the DID
+    // Build parameters — update_keys controls who can modify the DID
     let parameters = Parameters {
+        method: args.key_type.method(),
+        update_keys: Some(Arc::new(vec![Multibase::new(
+            signing_key.get_public_multikey().unwrap(),
+        )])),
         portable: Some(true),
-        ..args.key_type.genesis_parameters(&signing_key, &next_key)
+        ..Default::default()
     };
 
     // Build the DID document — use "{DID}" as a placeholder for the final DID identifier.

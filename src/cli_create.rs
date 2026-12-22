@@ -196,7 +196,7 @@ pub struct InteractiveCreateConfig {
     /// Pre-set address (URL or DID format). `None` = prompt.
     pub(crate) address: Option<String>,
     /// did:webvh version to create. `None` = `did:webvh:1.0`, or — when the
-    /// authorization keys are prompted for and `experimental-v1_1` or
+    /// authorization keys are prompted for and `experimental-pqc` or
     /// `experimental-v2_0` is on — ask.
     pub(crate) method: Option<Version>,
     /// Pre-set authorization keys. Empty = prompt + generate.
@@ -265,7 +265,7 @@ pub struct InteractiveCreateConfigBuilder {
 impl InteractiveCreateConfigBuilder {
     /// Create a DID of this did:webvh version. Skips the version prompt.
     ///
-    /// [`Version::V1_1`] (feature `experimental-v1_1`) and [`Version::V2_0`]
+    /// [`Version::V1_1`] (feature `experimental-pqc`) and [`Version::V2_0`]
     /// (feature `experimental-v2_0`) have no `updateKeys`: the authorization keys all sign the first entry and are bound into
     /// the SCID, and the next keys (required) authorize later updates.
     pub fn method(mut self, method: Version) -> Self {
@@ -574,25 +574,26 @@ pub async fn interactive_create_did(
 
     // ── Step 1b: did:webvh version ──
     // Asked only in an interactive run (no preset keys): a caller that
-    // presets the keys and not the version gets did:webvh:1.0, as before.
+    // presets the keys and not the version gets the version they need.
     let method = match config.method {
         Some(m) => m,
         None if config.authorization_keys.is_empty() => prompt_method()?,
-        None => Version::V1_0,
+        None => method_for_keys(&config.authorization_keys),
     };
     method.ensure_supported()?;
-    let v1_1 = method.is_v1_1_or_later();
+    // v2.0 has no `updateKeys` and names witnesses by hash.
+    let v2_0 = method.is_v2_0_or_later();
 
     // ── Step 2: Resolve authorization keys ──
     let auth_keys = if config.authorization_keys.is_empty() {
-        prompt_authorization_keys(&webvh_did, v1_1)?
+        prompt_authorization_keys(&webvh_did, method)?
     } else {
         config.authorization_keys
     };
 
     println!("{}", style("Authorizing Keys:").color256(69));
     for k in &auth_keys {
-        println!("\t{}", style(public_multikey(k, v1_1)?).color256(141));
+        println!("\t{}", style(public_multikey(k)?).color256(141));
     }
     println!();
 
@@ -657,12 +658,12 @@ pub async fn interactive_create_did(
         ..Default::default()
     };
 
-    // v1.0: the authorization keys are the updateKeys. Later versions have none: the
-    // keys sign the first entry and are bound into the SCID.
-    if !v1_1 {
+    // The authorization keys are the updateKeys. v2.0 has none: the keys sign
+    // the first entry and are bound into the SCID.
+    if !v2_0 {
         let update_keys: Vec<Multibase> = auth_keys
             .iter()
-            .map(|k| public_multikey(k, false).map(Multibase::new))
+            .map(|k| public_multikey(k).map(Multibase::new))
             .collect::<Result<_, _>>()?;
         parameters.update_keys = Some(Arc::new(update_keys));
     }
@@ -681,13 +682,13 @@ pub async fn interactive_create_did(
         Some(keys) => {
             let hashes = keys
                 .iter()
-                .map(|k| public_multikey_hash(k, v1_1).map(Multibase::new))
+                .map(|k| public_multikey_hash(k).map(Multibase::new))
                 .collect::<Result<Vec<_>, _>>()?;
             (hashes, keys)
         }
-        None => prompt_next_key_hashes(v1_1)?,
+        None => prompt_next_key_hashes(method)?,
     };
-    if v1_1 && next_key_hashes.is_empty() {
+    if v2_0 && next_key_hashes.is_empty() {
         return Err(DIDWebVHError::ParametersError(format!(
             "a {method} DID needs at least one next key: without one it could \
                  never be updated"
@@ -699,9 +700,9 @@ pub async fn interactive_create_did(
 
     // Witnesses
     let (witnesses_config, witness_secrets) = match config.witnesses {
-        Some(w) if v1_1 => (w.to_hashed(), config.witness_secrets),
+        Some(w) if v2_0 => (w.to_hashed(), config.witness_secrets),
         Some(w) => (w, config.witness_secrets),
-        None => prompt_witnesses(v1_1)?,
+        None => prompt_witnesses(method)?,
     };
     if matches!(&witnesses_config, Witnesses::Value { .. }) {
         parameters.witness = Some(Arc::new(witnesses_config));
@@ -975,14 +976,32 @@ fn prompt_address() -> Result<String, DIDWebVHError> {
     }
 }
 
-fn prompt_authorization_keys(webvh_did: &str, v1_1: bool) -> Result<Vec<Secret>, DIDWebVHError> {
+/// The version a DID with these preset update keys needs: did:webvh 1.0
+/// permits Ed25519 only, so an ML-DSA key needs 1.1. A key no version permits
+/// is refused when the entry is signed.
+fn method_for_keys(keys: &[Secret]) -> Version {
+    let permits_all = |v: Version| {
+        keys.iter()
+            .all(|k| v.suite_for_key(k.get_key_type()).is_some())
+    };
+    if !permits_all(Version::V1_0) && Version::V1_1.is_supported() && permits_all(Version::V1_1) {
+        Version::V1_1
+    } else {
+        Version::V1_0
+    }
+}
+
+fn prompt_authorization_keys(
+    webvh_did: &str,
+    version: Version,
+) -> Result<Vec<Secret>, DIDWebVHError> {
     println!(
         "{}",
         style("Authorization keys control who can update this DID.").color256(69)
     );
     println!(
         "\t{}",
-        style(if v1_1 {
+        style(if version.is_v2_0_or_later() {
             "Every key here signs the first log entry and is bound \
              into the DID's SCID. Later updates are signed by the next keys you \
              commit to below."
@@ -1003,7 +1022,7 @@ fn prompt_authorization_keys(webvh_did: &str, v1_1: bool) -> Result<Vec<Secret>,
         style(webvh_did).color256(141),
     );
 
-    prompt_keys(v1_1)
+    prompt_keys(version)
 }
 
 /// Which did:webvh version to create. Only asked when this build supports a
@@ -1013,11 +1032,11 @@ fn prompt_method() -> Result<Version, DIDWebVHError> {
         (Version::V1_0, "did:webvh:1.0 (current specification)"),
         (
             Version::V1_1,
-            "did:webvh:1.1 (DRAFT: post-quantum keys, SCID-bound creators; experimental)",
+            "did:webvh:1.1 (DRAFT: 1.0 plus post-quantum keys; experimental)",
         ),
         (
             Version::V2_0,
-            "did:webvh:2.0 (DRAFT: 1.1 plus heartbeat and no implicit services; experimental)",
+            "did:webvh:2.0 (DRAFT: post-quantum keys, SCID-bound creators, heartbeat; experimental)",
         ),
     ]
     .into_iter()

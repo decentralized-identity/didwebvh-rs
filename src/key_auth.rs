@@ -1,7 +1,7 @@
 //! Signing-key rules for did:webvh log entries.
 //!
-//! did:webvh v1.1 and v2.0 (drafts, decentralized-identity/didwebvh PRs #325,
-//! #316 and #319) identify
+//! did:webvh v1.1 and v2.0 (drafts, decentralized-identity/didwebvh PRs #324,
+//! and #316 and #319) identify
 //! every signing key by its *canonical* [multikey]: base58btc (`z6Mk…`) for
 //! Ed25519 and base64url (`ukC…` / `ukS…`) for ML-DSA-44 / ML-DSA-65, as the
 //! W3C Quantum-Resistant Cryptosuites draft requires. "Each key has exactly
@@ -15,7 +15,7 @@
 //!   `nextKeyHashes` hash;
 //! - [`is_post_quantum_suite`]: what counts for the post-quantum ratchet;
 //! - [`signing_key_string`]: the sorted, space-joined `versionId` input to a
-//!   v1.1 SCID.
+//!   v2.0 SCID.
 //!
 //! [multikey]: https://www.w3.org/TR/cid-1.0/#Multikey
 
@@ -66,6 +66,12 @@ impl ProofKey {
 
     /// Errors unless the multikey is in its canonical encoding.
     pub(crate) fn require_canonical(&self) -> Result<(), DIDWebVHError> {
+        // The multikey has been decoded, and base58btc has one string for any
+        // bytes, so for Ed25519 the prefix decides. (base64url does not: its
+        // last character can carry unused bits.)
+        if self.key_type == KeyType::Ed25519 && self.multikey.starts_with('z') {
+            return Ok(());
+        }
         let canonical = canonical_multikey(&self.multikey)?;
         if canonical != self.multikey {
             return Err(DIDWebVHError::ValidationError(format!(
@@ -84,8 +90,8 @@ impl ProofKey {
 /// Errors unless `proof`'s `proofValue` uses the multibase encoding its
 /// cryptosuite specifies: base64url (`u`) for `mldsa44-jcs-2024` and
 /// `mldsa65-jcs-2024` (W3C Quantum-Resistant Cryptosuites), base58btc (`z`)
-/// for `eddsa-jcs-2022` (W3C EdDSA Cryptosuites). Applied to did:webvh v1.1
-/// proofs only; v1.0 logs keep verifying whatever encoding they used.
+/// for `eddsa-jcs-2022` (W3C EdDSA Cryptosuites). Applied from did:webvh v1.1
+/// on; v1.0 logs keep verifying whatever encoding they used.
 pub(crate) fn require_canonical_proof_value(
     proof: &DataIntegrityProof,
 ) -> Result<(), DIDWebVHError> {
@@ -227,7 +233,7 @@ pub(crate) fn is_post_quantum_suite(suite: CryptoSuite) -> bool {
     }
 }
 
-/// The *signing key string* of a v1.1 first entry: the multikeys of every
+/// The *signing key string* of a v2.0 first entry: the multikeys of every
 /// key that signs it, sorted by Unicode code point (byte order for ASCII,
 /// never locale- or case-dependent) and joined by single spaces.
 ///
@@ -283,7 +289,7 @@ mod tests {
         }
     }
 
-    /// Spec PR #325, example 10: whatever the proof order, the string is
+    /// Spec PR #316: whatever the proof order, the string is
     /// built sorted.
     #[test]
     fn signing_key_string_sorts_and_joins() {
@@ -352,7 +358,7 @@ mod tests {
         );
     }
 
-    #[cfg(feature = "experimental-v1_1")]
+    #[cfg(feature = "experimental-pqc")]
     #[test]
     fn ml_dsa_canonical_is_base64url() {
         let secret = Secret::generate_ml_dsa_44(None, Some(&[3u8; 32]));
@@ -371,7 +377,7 @@ mod tests {
         assert_eq!(key.key_type, KeyType::MlDsa44);
     }
 
-    #[cfg(feature = "experimental-v1_1")]
+    #[cfg(feature = "experimental-pqc")]
     #[test]
     fn v1_1_suite_table() {
         assert_eq!(

@@ -124,7 +124,7 @@ pub struct UpdateDIDConfig<A: Signer = Secret, W: Signer = Secret> {
     /// take a single signer, so this must be empty for them.
     pub additional_signing_keys: Vec<A>,
     /// Upgrade the DID to this did:webvh version ([`Version::V1_1`] with
-    /// feature `experimental-v1_1`, [`Version::V2_0`] with
+    /// feature `experimental-pqc`, [`Version::V2_0`] with
     /// `experimental-v2_0`). `None` = keep the current version.
     /// Upgrading from v1.0 drops `updateKeys`; set
     /// [`next_key_hashes`](Self::next_key_hashes) as well unless v1.0
@@ -499,7 +499,7 @@ fn apply_param_overrides<A: Signer, W: Signer>(
     // refused by) the later versions' checks rather than being silently dropped.
     if let Some(method) = config.method.take() {
         params.method = Some(method);
-        if method.is_v1_1_or_later() {
+        if method.is_v2_0_or_later() {
             params.update_keys = None;
             params.pre_rotation_active = false;
         }
@@ -613,14 +613,14 @@ async fn do_deactivate<A: Signer, W: Signer>(
         .last()
         .ok_or_else(|| DIDWebVHError::LogEntryError("No log entries exist".to_string()))?;
 
-    // From did:webvh v1.1: one entry, `nextKeyHashes: []` so that no key can sign
+    // did:webvh v2.0: one entry, `nextKeyHashes: []` so that no key can sign
     // a later one (there are no updateKeys and no pre-rotation mode).
-    let v1_1 = config
+    let v2_0 = config
         .method
         .or(last_entry.validated_parameters.method)
         .unwrap_or_default()
-        .is_v1_1_or_later();
-    if v1_1 {
+        .is_v2_0_or_later();
+    if v2_0 {
         let doc = last_entry.get_state().clone();
         let mut params = Parameters {
             deactivated: Some(true),
@@ -639,15 +639,23 @@ async fn do_deactivate<A: Signer, W: Signer>(
         return build_result(config.state);
     }
 
+    let signing_keys = signers(&config.signing_key, &config.additional_signing_keys);
+
     // If pre-rotation is active, create an intermediate entry to disable it first
     if last_entry.validated_parameters.pre_rotation_active {
         let doc = last_entry.get_state().clone();
-        let vm = config.signing_key.verification_method();
-        let pk = vm.split('#').next().unwrap_or(vm);
-        let pk = pk.strip_prefix("did:key:").unwrap_or(pk);
+        let keys = signing_keys
+            .iter()
+            .map(|key| {
+                let vm = key.verification_method();
+                let did = vm.split('#').next().unwrap_or(vm);
+                Multibase::new(did.strip_prefix("did:key:").unwrap_or(did))
+            })
+            .collect();
 
         let disable_params = Parameters {
-            update_keys: Some(Arc::new(vec![Multibase::new(pk.to_string())])),
+            method: config.method,
+            update_keys: Some(Arc::new(keys)),
             next_key_hashes: Some(Arc::new(Vec::new())),
             ..Default::default()
         };
@@ -657,7 +665,7 @@ async fn do_deactivate<A: Signer, W: Signer>(
             // Deactivation can append two entries (pre-rotation teardown + final);
             // a single caller-supplied `version_time` can't keep them distinct, so
             // this multi-entry path keeps the default per-entry `now()` stamping.
-            .create_log_entry(None, &doc, &disable_params, &config.signing_key)
+            .create_log_entry_with_signers(None, &doc, &disable_params, &signing_keys)
             .await?;
 
         // Sign witness proofs for the intermediate entry
@@ -674,6 +682,7 @@ async fn do_deactivate<A: Signer, W: Signer>(
         .clone();
 
     let deactivate_params = Parameters {
+        method: config.method,
         deactivated: Some(true),
         update_keys: Some(Arc::new(Vec::new())),
         ..Default::default()
@@ -682,7 +691,7 @@ async fn do_deactivate<A: Signer, W: Signer>(
     config
         .state
         // See the deactivation note above: keep the default `now()` here too.
-        .create_log_entry(None, &doc, &deactivate_params, &config.signing_key)
+        .create_log_entry_with_signers(None, &doc, &deactivate_params, &signing_keys)
         .await?;
 
     sign_new_entry_witnesses(&mut config.state, &config.witness_secrets).await?;

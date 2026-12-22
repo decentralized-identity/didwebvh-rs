@@ -8,7 +8,7 @@
 //!   cargo run --example generate_large_did -- --url https://example.com
 //!   cargo run --example generate_large_did -- --url https://example.com:8080/custom/path
 //!   cargo run --example generate_large_did -- --url https://example.com --target-kb 2048
-//!   cargo run --example generate_large_did --features experimental-v1_1 -- \
+//!   cargo run --example generate_large_did --features experimental-pqc -- \
 //!       --url https://example.com --key-type ml-dsa-44
 
 // Benchmarking / display math casts are intentional.
@@ -53,7 +53,7 @@ struct Args {
     services: usize,
 
     /// Cryptographic suite used for all update keys.
-    /// PQC options are gated on the `experimental-v1_1` Cargo feature.
+    /// PQC options are gated on the `experimental-pqc` Cargo feature.
     #[arg(short = 'k', long, value_enum, default_value_t = Suite::default())]
     key_type: Suite,
 }
@@ -108,14 +108,10 @@ pub async fn main() -> Result<()> {
 
     let did_document = build_did_document(&did_template, &signing_key, args.services)?;
 
-    let method = args.key_type.method();
-    let mut params = Parameters::new();
-    params.with_method(method);
-    if !method.is_v1_1_or_later() {
-        params.with_update_keys(vec![signing_key.get_public_multikey()?]);
-    }
-    let params = params
+    let params = Parameters::new()
+        .with_method(args.key_type.method().unwrap_or_default())
         .with_portable(true)
+        .with_update_keys(vec![signing_key.get_public_multikey()?])
         .with_next_key_hashes(vec![
             next_keys[0].get_public_multikey_hash()?,
             next_keys[1].get_public_multikey_hash()?,
@@ -365,15 +361,12 @@ async fn create_update_entry(
         Multibase::new(next_key2.get_public_multikey_hash()?),
     ]));
 
-    // Rotate update keys to previous next keys. (did:webvh 1.1 has no
-    // `updateKeys`: the committed hash authorizes the signer.)
-    if !args.key_type.method().is_v1_1_or_later() {
-        let update_keys = previous_keys
-            .iter()
-            .map(|s| Multibase::new(s.get_public_multikey().unwrap()))
-            .collect();
-        new_params.update_keys = Some(Arc::new(update_keys));
-    }
+    // Rotate update keys to previous next keys
+    let update_keys = previous_keys
+        .iter()
+        .map(|s| Multibase::new(s.get_public_multikey().unwrap()))
+        .collect();
+    new_params.update_keys = Some(Arc::new(update_keys));
 
     // Build an updated document with varied services to add bulk
     let signing_key = previous_keys

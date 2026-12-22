@@ -28,8 +28,12 @@ pub struct LogEntry1_1 {
     pub state: Value,
 
     /// Data Integrity Proofs: one object or an array when read, always an
-    /// array when written. Each may name its key by `verificationHash`.
-    #[serde(skip_serializing_if = "Vec::is_empty", default, with = "stored_proof")]
+    /// array when written.
+    #[serde(
+        skip_serializing_if = "Vec::is_empty",
+        default,
+        with = "stored_proof::by_method"
+    )]
     pub proof: Vec<affinidi_data_integrity::DataIntegrityProof>,
 }
 

@@ -2,7 +2,7 @@
 //!
 //! - An unknown `method` is refused (it used to fall back to v1.0 silently).
 //! - `did:webvh:1.1` and `did:webvh:2.0` are drafts: only a build with
-//!   `experimental-v1_1` or `experimental-v2_0` accepts them, each its own.
+//!   `experimental-pqc` or `experimental-v2_0` accepts them (which includes the former).
 
 use didwebvh_rs::log_entry::LogEntry;
 use serde_json::json;
@@ -40,13 +40,13 @@ fn v1_0_method_is_accepted() {
         .expect("did:webvh:1.0 parses");
 }
 
-#[cfg(not(feature = "experimental-v1_1"))]
+#[cfg(not(feature = "experimental-pqc"))]
 #[test]
 fn v1_1_is_refused_without_the_feature() {
     let err = LogEntry::deserialize_string(&entry_with_method("did:webvh:1.1"), None)
-        .expect_err("did:webvh:1.1 needs experimental-v1_1");
+        .expect_err("did:webvh:1.1 needs experimental-pqc");
     assert!(
-        err.to_string().contains("experimental-v1_1"),
+        err.to_string().contains("experimental-pqc"),
         "the error names the feature: {err}"
     );
     assert!(didwebvh_rs::Version::try_from("did:webvh:1.1").is_err());

@@ -73,7 +73,7 @@ pub fn did_key_verification_method(multikey: &str) -> String {
 
 /// Generate a fresh `did:key` whose multikey is in the encoding its key
 /// type requires — base64url (`u…`) for ML-DSA, as the W3C Quantum-Resistant
-/// Cryptosuites draft and did:webvh v1.1 require, base58btc (`z…`) otherwise
+/// Cryptosuites draft and did:webvh v1.1 on require, base58btc (`z…`) otherwise
 /// — and return `(did, secret)` with `secret.id` set to the key's
 /// verification method (see [`did_key_verification_method`]).
 ///

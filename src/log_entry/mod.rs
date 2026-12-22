@@ -205,7 +205,7 @@ pub enum LogEntry {
     /// Interim 1.0 spec where nulls were used instead of empty arrays and objects
     Spec1_0Pre(LogEntry1_0Pre),
 
-    /// did:webvh v1.1 (draft). Only produced with the `experimental-v1_1`
+    /// did:webvh v1.1 (draft). Only produced with the `experimental-pqc`
     /// feature: without it `did:webvh:1.1` does not parse.
     Spec1_1(LogEntry1_1),
 
@@ -466,7 +466,7 @@ impl LogEntry {
         // this build does not recognise is an error, never a silent fallback:
         // "unrecognised values are rejected and never silently downgraded"
         // (didwebvh §Verification examples). Falling back would also let a
-        // build without `experimental-v1_1` process a `did:webvh:1.1` entry
+        // build without `experimental-pqc` process a `did:webvh:1.1` entry
         // under the 1.0 rules.
         let version = match values.get("parameters").and_then(|p| p.get("method")) {
             None => version.unwrap_or_default(),
@@ -543,14 +543,21 @@ impl LogEntry {
         }
     }
 
-    /// Reads a v1.1 or v2.0 entry. "A log entry processed under v1.1 MUST NOT
-    /// include `updateKeys`" (v2.0 likewise): their parameter types have no
-    /// such field, so without this check serde would silently drop it.
+    /// Reads a v1.1 or v2.0 entry. A v2.0 entry must not include
+    /// `updateKeys`: its parameter type has no such field, so without this
+    /// check serde would silently drop it.
     fn from_value_v1_1_or_later(
         values: Value,
         version: Version,
     ) -> Result<LogEntry, DIDWebVHError> {
         version.ensure_supported()?;
+        if version == Version::V1_1 {
+            return serde_json::from_value(values)
+                .map(LogEntry::Spec1_1)
+                .map_err(|e| {
+                    DIDWebVHError::LogEntryError(format!("Failed to parse LogEntry: {e}"))
+                });
+        }
         if values
             .get("parameters")
             .is_some_and(|p| p.get("updateKeys").is_some())
@@ -559,12 +566,9 @@ impl LogEntry {
                 "updateKeys must not appear in a {version} log entry"
             )));
         }
-        if version == Version::V1_1 {
-            serde_json::from_value(values).map(LogEntry::Spec1_1)
-        } else {
-            serde_json::from_value(values).map(LogEntry::Spec2_0)
-        }
-        .map_err(|e| DIDWebVHError::LogEntryError(format!("Failed to parse LogEntry: {e}")))
+        serde_json::from_value(values)
+            .map(LogEntry::Spec2_0)
+            .map_err(|e| DIDWebVHError::LogEntryError(format!("Failed to parse LogEntry: {e}")))
     }
 
     /// Get the WebVH Specification version for this LogEntry

@@ -8,7 +8,7 @@ use crate::{
     log_entry::{LogEntryMethods, resolve_proof_key},
     parameters::Parameters,
 };
-use affinidi_data_integrity::{DataIntegrityProof, VerifyOptions};
+use affinidi_data_integrity::{DataIntegrityProof, VerifyOptions, did_vm::ResolvedKey};
 use std::{
     borrow::Cow,
     fs::File,
@@ -76,8 +76,8 @@ impl LogEntry {
         debug!("Verifiying LogEntry: {}", self.get_version_id());
 
         let version = self.get_webvh_version();
-        if version.is_v1_1_or_later() {
-            return self.verify_log_entry_v1_1(version, previous_log_entry, previous_parameters);
+        if version.is_v2_0_or_later() {
+            return self.verify_log_entry_v2_0(version, previous_log_entry, previous_parameters);
         }
         crate::url::check_state_id(version, self.get_state())?;
 
@@ -88,8 +88,6 @@ impl LogEntry {
                 "Missing proof in the signed LogEntry!".to_string(),
             ));
         }
-
-        let version = Version::V1_0;
 
         // Every proof's shape, before anything else is read from the entry.
         let mut signing_keys = Vec::with_capacity(proofs.len());
@@ -104,7 +102,9 @@ impl LogEntry {
 
             // The cryptosuite must be the one the active version binds to
             // the signing key's type (`Version::suite_for_key`): v1.0 permits
-            // eddsa-jcs-2022 only. Binding the suite to the key blocks algorithm
+            // eddsa-jcs-2022 only; v1.1 adds mldsa44-jcs-2024 and
+            // mldsa65-jcs-2024, and requires rejecting mldsa87-jcs-2024 while
+            // it is pending. Binding the suite to the key blocks algorithm
             // substitution: the key bytes are decoded from the did:key
             // independently of the suite, so a proof that names another suite
             // would feed them to a verifier they were not made for. RDFC
@@ -121,7 +121,17 @@ impl LogEntry {
                         .join(" or "),
                 )));
             }
-            let signing_key = resolve_proof_key(proof)?;
+            let signing_key = if version.is_v1_1_or_later() {
+                // v1.1 §"Key Types and Encodings" and §"Proof Verification
+                // Methods": one encoding per key type, and the did:key URL
+                // in the one form its key type takes. (For the Ed25519 keys
+                // of v1.0, `check_signing_key_authorized` covers both.)
+                let key = key_auth::ProofKey::from_proof(proof)?;
+                key.require_canonical()?;
+                ResolvedKey::new(key.key_type, key.public_key_bytes)
+            } else {
+                resolve_proof_key(proof)?
+            };
             let bound_suite = version.suite_for_key(signing_key.key_type);
             if bound_suite != Some(proof.cryptosuite) {
                 return Err(DIDWebVHError::ValidationError(match bound_suite {
@@ -136,6 +146,9 @@ impl LogEntry {
                         proof.cryptosuite, signing_key.key_type, proof.verification_method,
                     ),
                 }));
+            }
+            if version.is_v1_1_or_later() {
+                key_auth::require_canonical_proof_value(proof)?;
             }
             signing_keys.push(signing_key);
         }
@@ -199,6 +212,7 @@ impl LogEntry {
         // set). Every proof must pass every check, and no key may sign
         // more than one of them.
         let mut signers: Vec<Vec<u8>> = Vec::with_capacity(proofs.len());
+        let mut has_post_quantum_proof = false;
         for (proof, signing_key) in proofs.iter().zip(signing_keys) {
             if signers.contains(&signing_key.public_key_bytes) {
                 return Err(DIDWebVHError::ValidationError(format!(
@@ -228,6 +242,7 @@ impl LogEntry {
                     DIDWebVHError::LogEntryError(format!("Signature verification failed: {e}"))
                 })?;
 
+            has_post_quantum_proof |= key_auth::is_post_quantum_suite(proof.cryptosuite);
             signers.push(signing_key.public_key_bytes);
         }
 
@@ -254,7 +269,8 @@ impl LogEntry {
             working_entry.verify_scid(None)?;
         }
 
-        // Track used keys, for a later upgrade to v1.1.
+        // The v1.1 rule that a post-quantum proof cannot be dropped, and the
+        // used keys, for a later upgrade to v2.0.
         // `check_signing_key_authorized` above has already required each
         // verificationMethod to be a did:key one.
         let signers = proofs
@@ -263,15 +279,15 @@ impl LogEntry {
                 crate::did_key::vm_multikey(&p.verification_method).map(key_auth::canonical_or_raw)
             })
             .collect::<Result<Vec<_>, _>>()?;
-        parameters.record_proof_keys(&entry_parameters, &signers, false)?;
+        parameters.record_proof_keys(&entry_parameters, &signers, has_post_quantum_proof)?;
 
         debug!("LogEntry {} successfully verified", self.get_version_id());
 
         Ok(parameters)
     }
 
-    /// Verifies a did:webvh v1.1 or v2.0 entry (drafts,
-    /// decentralized-identity/didwebvh PRs #325, and #316 + #319 + #320).
+    /// Verifies a did:webvh v2.0 entry (draft,
+    /// decentralized-identity/didwebvh PRs #316 + #319 + #320).
     ///
     /// 1. `state`: a v2.0 entry may leave it out, unless it is the first
     ///    entry or the first one under v2.0. Its `id` must be one the version
@@ -286,13 +302,13 @@ impl LogEntry {
     ///    sets `nextKeyHashes`, no downgrade, ...).
     /// 4. Authorization: the first entry's keys are bound into the SCID (step
     ///    6); a later entry's keys hash into the active `nextKeyHashes`; the
-    ///    entry upgrading a v1.0 DID follows §Upgrading ([`Self::authorize_v1_1_keys`]).
+    ///    entry upgrading a DID from an earlier version follows §Upgrading ([`Self::authorize_v2_0_keys`]).
     /// 5. Used keys and the post-quantum ratchet
     ///    ([`Parameters::record_proof_keys`]).
     /// 6. versionId / entryHash, versionTime, portability, and — for the
     ///    first entry — the SCID computed with the signing key string as the
     ///    `versionId` input.
-    fn verify_log_entry_v1_1(
+    fn verify_log_entry_v2_0(
         &self,
         version: Version,
         previous_log_entry: Option<&LogEntry>,
@@ -378,7 +394,7 @@ impl LogEntry {
             // First entry: authorized by the SCID binding, checked below.
             (None, _) => {}
             (Some(_), Some(previous)) => {
-                Self::authorize_v1_1_keys(version, previous, &signing_keys)?;
+                Self::authorize_v2_0_keys(version, previous, &signing_keys)?;
             }
             (Some(_), None) => {
                 return Err(DIDWebVHError::ValidationError(
@@ -444,22 +460,22 @@ impl LogEntry {
         Ok(Cow::Owned(restored))
     }
 
-    /// Are `signing_keys` (canonical multikeys) authorized to sign a v1.1+
+    /// Are `signing_keys` (canonical multikeys) authorized to sign a v2.0
     /// entry that follows an entry whose validated parameters are `previous`?
     ///
-    /// - After a v1.1 entry: each key's hash must be in the active
+    /// - After a v2.0 entry: each key's hash must be in the active
     ///   `nextKeyHashes`. An empty list authorizes nothing: updates stopped.
-    /// - Upgrading from v1.0 with pre-rotation active: the same, against the
-    ///   v1.0 `nextKeyHashes`.
-    /// - Upgrading from v1.0 without pre-rotation: each key must be in the
-    ///   active v1.0 `updateKeys` — the keys that could have signed the entry
-    ///   under v1.0.
-    pub(crate) fn authorize_v1_1_keys(
+    /// - Upgrading from v1.x with pre-rotation active: the same, against the
+    ///   v1.x `nextKeyHashes`.
+    /// - Upgrading from v1.x without pre-rotation: each key must be in the
+    ///   active `updateKeys` — the keys that could have signed the entry
+    ///   under v1.x.
+    pub(crate) fn authorize_v2_0_keys(
         version: Version,
         previous: &Parameters,
         signing_keys: &[String],
     ) -> Result<(), DIDWebVHError> {
-        let upgrading = !previous.method.unwrap_or_default().is_v1_1_or_later();
+        let upgrading = !previous.method.unwrap_or_default().is_v2_0_or_later();
         if upgrading && !previous.pre_rotation_active {
             for key in signing_keys {
                 if !previous
@@ -468,7 +484,7 @@ impl LogEntry {
                     .any(|k| k.as_str() == key)
                 {
                     return Err(DIDWebVHError::ValidationError(format!(
-                        "Signing key ({key}) is not in the active v1.0 updateKeys, so it cannot \
+                        "Signing key ({key}) is not in the active updateKeys, so it cannot \
                          sign the entry upgrading the DID to {version}"
                     )));
                 }

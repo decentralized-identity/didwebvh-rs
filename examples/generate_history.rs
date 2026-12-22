@@ -9,12 +9,12 @@
 //! 3. They swap a witness node once every 6 months (maintaining 3 threashold, 4 witnesses)
 //! 4. They swap a watcher node once every 6 months (maintaining 3 watchers)
 //!
-//! Try PQC with `--features experimental-v1_1 -- --key-type ml-dsa-44` to
+//! Try PQC with `--features experimental-pqc -- --key-type ml-dsa-44` to
 //! benchmark post-quantum signatures on a realistic history.
 //!
 //! Compare did:webvh v1.0 and the drafts v1.1 and v2.0 on the same scenario
-//! with `--features experimental-v1_1 -- --spec v1.1` or
-//! `--features experimental-v2_0 -- --spec v2.0`. Under both there is no
+//! with `--features experimental-pqc -- --spec v1.1` or
+//! `--features experimental-v2_0 -- --spec v2.0`. Under v2.0 there is no
 //! `updateKeys`: each month's signer is authorized by the hash committed the
 //! month before.
 
@@ -75,11 +75,12 @@ enum Spec {
     #[default]
     #[value(name = "v1.0")]
     V1_0,
-    /// did:webvh 1.1 (draft): no `updateKeys`; signers authorized by hash.
-    #[cfg(feature = "experimental-v1_1")]
+    /// did:webvh 1.1 (draft): 1.0 plus post-quantum keys.
+    #[cfg(feature = "experimental-pqc")]
     #[value(name = "v1.1")]
     V1_1,
-    /// did:webvh 2.0 (draft): as 1.1, and unchanged documents are left out.
+    /// did:webvh 2.0 (draft): no `updateKeys`, signers authorized by hash,
+    /// and unchanged documents left out.
     #[cfg(feature = "experimental-v2_0")]
     #[value(name = "v2.0")]
     V2_0,
@@ -89,7 +90,7 @@ impl Spec {
     fn method(self) -> Version {
         match self {
             Spec::V1_0 => Version::V1_0,
-            #[cfg(feature = "experimental-v1_1")]
+            #[cfg(feature = "experimental-pqc")]
             Spec::V1_1 => Version::V1_1,
             #[cfg(feature = "experimental-v2_0")]
             Spec::V2_0 => Version::V2_0,
@@ -97,8 +98,8 @@ impl Spec {
     }
 
     /// No `updateKeys`; keys and witnesses are named by hash.
-    fn is_v1_1_or_later(self) -> bool {
-        self.method().is_v1_1_or_later()
+    fn is_v2_0_or_later(self) -> bool {
+        self.method().is_v2_0_or_later()
     }
 }
 
@@ -106,7 +107,7 @@ impl Spec {
 #[command(version, about, long_about = None)]
 struct Args {
     /// did:webvh version of the generated log. `v1.1` and `v2.0` (drafts)
-    /// need the `experimental-v1_1` and `experimental-v2_0` Cargo features.
+    /// need the `experimental-pqc` and `experimental-v2_0` Cargo features.
     #[arg(long, value_enum, default_value_t = Spec::default())]
     spec: Spec,
 
@@ -123,7 +124,7 @@ struct Args {
     interactive: bool,
 
     /// Cryptographic suite used for update keys and witness signatures.
-    /// PQC options are gated on the `experimental-v1_1` and
+    /// PQC options are gated on the `experimental-pqc` and
     /// `experimental-v2_0` Cargo features.
     #[arg(short = 'k', long, value_enum, default_value_t = Suite::default())]
     key_type: Suite,
@@ -135,10 +136,8 @@ pub async fn main() -> Result<()> {
     // did:webvh 1.0 permits Ed25519 only: a post-quantum suite needs 1.1 or 2.0.
     if args.spec == Spec::V1_0 {
         args.spec = match args.key_type.method() {
-            #[cfg(feature = "experimental-v1_1")]
-            Version::V1_1 => Spec::V1_1,
-            #[cfg(feature = "experimental-v2_0")]
-            Version::V2_0 => Spec::V2_0,
+            #[cfg(feature = "experimental-pqc")]
+            Some(Version::V1_1) => Spec::V1_1,
             _ => Spec::V1_0,
         };
     }
@@ -532,11 +531,11 @@ fn new_key(args: &Args) -> Result<(String, Secret)> {
     Ok(generate_did_key(args.key_type.key_type())?)
 }
 
-/// A new witness, its secret stored under the witness id. From v1.1, that is
+/// A new witness, its secret stored under the witness id. In v2.0, that is
 /// the hash of its key.
 async fn new_witness(args: &Args, secrets: &mut SimpleSecretsResolver) -> Result<Witness> {
     let (did, mut secret) = new_key(args)?;
-    let id = if args.spec.is_v1_1_or_later() {
+    let id = if args.spec.is_v2_0_or_later() {
         secret.get_public_multikey_hash()?
     } else {
         did
@@ -548,13 +547,9 @@ async fn new_witness(args: &Args, secrets: &mut SimpleSecretsResolver) -> Result
     })
 }
 
-/// The key's `nextKeyHashes` value for `args.spec`.
-fn key_hash(args: &Args, key: &Secret) -> Result<String> {
-    Ok(if args.spec.is_v1_1_or_later() {
-        key.get_public_multikey_hash()?
-    } else {
-        key.get_public_keymultibase_hash()?
-    })
+/// The key's `nextKeyHashes` value.
+fn key_hash(key: &Secret) -> Result<String> {
+    Ok(key.get_public_multikey_hash()?)
 }
 
 async fn generate_did(
@@ -634,18 +629,17 @@ async fn generate_did(
     };
 
     let mut builder = Parameters::new();
-    if args.spec.is_v1_1_or_later() {
+    if args.spec.is_v2_0_or_later() {
         // The signer is bound into the SCID instead of `updateKeys`.
         builder.with_method(args.spec.method());
     } else {
-        builder.with_update_keys(vec![signing_did1_secret.get_public_keymultibase()?]);
+        builder
+            .with_method(args.spec.method())
+            .with_update_keys(vec![signing_did1_secret.get_public_multikey()?]);
     }
     builder
         .with_portable(true)
-        .with_next_key_hashes(vec![
-            key_hash(args, &next_key1)?,
-            key_hash(args, &next_key2)?,
-        ])
+        .with_next_key_hashes(vec![key_hash(&next_key1)?, key_hash(&next_key2)?])
         .with_watchers(vec![
             "https://watcher-1.affinidi.com/v1/webvh".to_string(),
             "https://watcher-2.affinidi.com/v1/webvh".to_string(),
@@ -746,16 +740,16 @@ async fn create_log_entry(
     stats.update_keys_generated += 2;
 
     new_params.next_key_hashes = Some(Arc::new(vec![
-        Multibase::new(key_hash(args, &next_key1)?),
-        Multibase::new(key_hash(args, &next_key2)?),
+        Multibase::new(key_hash(&next_key1)?),
+        Multibase::new(key_hash(&next_key2)?),
     ]));
 
-    // v1.0: reveal this entry's update keys (they must hash into the previous
-    // nextKeyHashes). Later versions have none: the signer's hash is enough.
-    if !args.spec.is_v1_1_or_later() {
+    // v1.x: reveal this entry's update keys (they must hash into the previous
+    // nextKeyHashes). v2.0 has none: the signer's hash is enough.
+    if !args.spec.is_v2_0_or_later() {
         let update_keys = previous_keys
             .iter()
-            .map(|s| Multibase::new(s.get_public_keymultibase().unwrap()))
+            .map(|s| Multibase::new(s.get_public_multikey().unwrap()))
             .collect();
         new_params.update_keys = Some(Arc::new(update_keys));
     }

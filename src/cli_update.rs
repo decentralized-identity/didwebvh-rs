@@ -74,7 +74,7 @@ pub enum UpdateOperation {
     /// Permanently deactivate (revoke) the DID.
     Revoke,
     /// Upgrade the DID to a later did:webvh version: v1.1 (draft; feature
-    /// `experimental-v1_1`) or v2.0 (draft; feature `experimental-v2_0`). The
+    /// `experimental-pqc`) or v2.0 (draft; feature `experimental-v2_0`). The
     /// SCID is kept. Coming from v1.0, `updateKeys` is dropped and the next
     /// keys committed in the upgrading entry authorize later updates.
     Upgrade(Version),
@@ -551,26 +551,12 @@ async fn do_modify(
     // A deactivated DID has an empty `update_keys` set, and the authorization-key
     // prompt allows deselecting every key — both leave `active_update_keys`
     // empty. Indexing `[0]` here used to panic instead of erroring.
-    let active_key = new_params
-        .active_update_keys
-        .first()
-        .ok_or_else(|| {
-            DIDWebVHError::DIDError(
-                "No active update keys are available to sign this update. A deactivated DID \
-                 cannot be updated, and at least one authorization key must be selected."
-                    .to_string(),
-            )
-        })?
-        .clone();
-
-    let signing_key = secrets
-        .find_by_public_key(active_key.as_str())
-        .ok_or_else(|| {
-            DIDWebVHError::DIDError(format!(
-                "No signing key found for active update key: {active_key}"
-            ))
-        })?
-        .clone();
+    let signing_key = update_key_signer(
+        &new_params.active_update_keys,
+        &previous.validated_parameters,
+        secrets,
+    )?
+    .clone();
 
     let log_entry = webvh_state
         .create_log_entry(None, &new_state, &new_params, &signing_key)
@@ -707,26 +693,12 @@ async fn do_migrate(
     // A deactivated DID has an empty `update_keys` set, and the authorization-key
     // prompt allows deselecting every key — both leave `active_update_keys`
     // empty. Indexing `[0]` here used to panic instead of erroring.
-    let active_key = new_params
-        .active_update_keys
-        .first()
-        .ok_or_else(|| {
-            DIDWebVHError::DIDError(
-                "No active update keys are available to sign this update. A deactivated DID \
-                 cannot be updated, and at least one authorization key must be selected."
-                    .to_string(),
-            )
-        })?
-        .clone();
-
-    let signing_key = secrets
-        .find_by_public_key(active_key.as_str())
-        .ok_or_else(|| {
-            DIDWebVHError::DIDError(format!(
-                "No signing key found for active update key: {active_key}"
-            ))
-        })?
-        .clone();
+    let signing_key = update_key_signer(
+        &new_params.active_update_keys,
+        &last_entry.validated_parameters,
+        secrets,
+    )?
+    .clone();
 
     webvh_state
         .create_log_entry(None, &new_did_doc, &new_params, &signing_key)
@@ -773,7 +745,7 @@ async fn do_revoke(
         ));
     }
 
-    // From did:webvh v1.1: a single entry, `nextKeyHashes: []`.
+    // did:webvh v2.0: a single entry, `nextKeyHashes: []`.
     if commits_to_keys(last_entry) {
         let signers = select_committed_signers(&last_entry.validated_parameters, secrets)?;
         let signer_refs: Vec<&dyn Signer> = signers.iter().map(|k| k as &dyn Signer).collect();
@@ -860,11 +832,9 @@ async fn deactivate_pre_rotation(
     })?;
 
     let new_params = Parameters {
-        update_keys: Some(Arc::new(vec![Multibase::new(
-            new_update_key
-                .get_public_keymultibase()
-                .map_err(map_key_err)?,
-        )])),
+        update_keys: Some(Arc::new(vec![Multibase::new(public_multikey(
+            new_update_key,
+        )?)])),
         next_key_hashes: Some(Arc::new(Vec::new())),
         ..Default::default()
     };
@@ -887,17 +857,8 @@ async fn revoke_entry(
         .last()
         .ok_or_else(|| DIDWebVHError::LogEntryError("No log entries found".to_string()))?;
 
-    let key = last_entry
-        .validated_parameters
-        .active_update_keys
-        .first()
-        .ok_or_else(|| {
-            DIDWebVHError::ParametersError("No active update key available".to_string())
-        })?;
-
-    let signing_key = secrets.find_by_public_key(key.as_str()).ok_or_else(|| {
-        DIDWebVHError::ParametersError(format!("No secret found for update key: {key}"))
-    })?;
+    let params = &last_entry.validated_parameters;
+    let signing_key = update_key_signer(&params.active_update_keys, params, secrets)?;
 
     let new_params = Parameters {
         deactivated: Some(true),
@@ -949,7 +910,7 @@ fn prompt_update_parameters(
         old_entry.validated_parameters.witness.clone(),
         &mut new_params,
         secrets,
-        false,
+        old_entry.validated_parameters.method.unwrap_or_default(),
     )?;
 
     // Watchers
@@ -970,6 +931,7 @@ fn prompt_update_authorization_keys(
     secrets: &mut UpdateSecrets,
 ) -> Result<(), DIDWebVHError> {
     let theme = ColorfulTheme::default();
+    let version = old_params.method.unwrap_or_default();
 
     if old_params.pre_rotation_active {
         // Pre-rotation mode
@@ -992,11 +954,7 @@ fn prompt_update_authorization_keys(
                 select_update_keys_from_next_hashes(&old_params.next_key_hashes, secrets)?;
             let new_keys: Vec<Multibase> = update_keys
                 .iter()
-                .map(|k| {
-                    k.get_public_keymultibase()
-                        .map(Multibase::new)
-                        .map_err(map_key_err)
-                })
+                .map(|k| public_multikey(k).map(Multibase::new))
                 .collect::<Result<_, _>>()?;
             let new_keys = Arc::new(new_keys);
             new_params.update_keys = Some(new_keys.clone());
@@ -1007,18 +965,14 @@ fn prompt_update_authorization_keys(
                 select_update_keys_from_next_hashes(&old_params.next_key_hashes, secrets)?;
             let new_keys: Vec<Multibase> = update_keys
                 .iter()
-                .map(|k| {
-                    k.get_public_keymultibase()
-                        .map(Multibase::new)
-                        .map_err(map_key_err)
-                })
+                .map(|k| public_multikey(k).map(Multibase::new))
                 .collect::<Result<_, _>>()?;
             let new_keys = Arc::new(new_keys);
             new_params.update_keys = Some(new_keys.clone());
             new_params.active_update_keys = new_keys;
 
             // New next key hashes
-            let next_hashes = prompt_create_next_key_hashes_for_update(secrets, false)?;
+            let next_hashes = prompt_create_next_key_hashes_for_update(secrets, version)?;
             if next_hashes.is_empty() {
                 return Err(DIDWebVHError::ParametersError(
                     "No next key hashes created for pre-rotation mode".to_string(),
@@ -1035,7 +989,7 @@ fn prompt_update_authorization_keys(
             "Enable pre-rotation? (Commit to future key hashes for added security)",
             false,
         )? {
-            let next_hashes = prompt_create_next_key_hashes_for_update(secrets, false)?;
+            let next_hashes = prompt_create_next_key_hashes_for_update(secrets, version)?;
             if next_hashes.is_empty() {
                 return Err(DIDWebVHError::ParametersError(
                     "No next key hashes created for pre-rotation mode".to_string(),
@@ -1073,11 +1027,9 @@ fn prompt_update_authorization_keys(
                     "Would you like to create new update keys to add to the authorized keys?",
                     false,
                 )? {
-                    let keys = prompt_keys(false)?;
+                    let keys = prompt_keys(version)?;
                     for k in keys {
-                        new_update_keys.push(Multibase::new(
-                            k.get_public_keymultibase().map_err(map_key_err)?,
-                        ));
+                        new_update_keys.push(Multibase::new(public_multikey(&k)?));
                         secrets.add_key(&k)?;
                     }
                 }
@@ -1133,9 +1085,9 @@ fn select_update_keys_from_next_hashes(
 /// Wrapper around `prompt_next_key_hashes` that also stores generated keys in UpdateSecrets.
 fn prompt_create_next_key_hashes_for_update(
     secrets: &mut UpdateSecrets,
-    v1_1: bool,
+    version: Version,
 ) -> Result<Vec<Multibase>, DIDWebVHError> {
-    let (hashes, keys) = prompt_next_key_hashes(v1_1)?;
+    let (hashes, keys) = prompt_next_key_hashes(version)?;
     for key in &keys {
         secrets.add_key(key)?;
     }
@@ -1146,7 +1098,7 @@ fn prompt_modify_witness_params(
     old_witness: Option<Arc<Witnesses>>,
     new_params: &mut Parameters,
     secrets: &mut UpdateSecrets,
-    v1_1: bool,
+    version: Version,
 ) -> Result<(), DIDWebVHError> {
     let theme = ColorfulTheme::default();
 
@@ -1216,13 +1168,13 @@ fn prompt_modify_witness_params(
             .map_err(map_io)?;
 
         let new_witnesses =
-            prompt_modify_witness_nodes(witness_nodes, new_threshold, secrets, v1_1)?;
+            prompt_modify_witness_nodes(witness_nodes, new_threshold, secrets, version)?;
 
         let new_witnesses = Witnesses::Value {
             threshold: new_threshold,
             witnesses: new_witnesses,
         };
-        new_params.witness = Some(Arc::new(if v1_1 {
+        new_params.witness = Some(Arc::new(if version.is_v2_0_or_later() {
             // Witnesses kept from v1.0 have did:key ids.
             new_witnesses.to_hashed()
         } else {
@@ -1232,7 +1184,7 @@ fn prompt_modify_witness_params(
     }
 
     // No existing witnesses, create new ones
-    let (witnesses, new_secrets) = prompt_witnesses(v1_1)?;
+    let (witnesses, new_secrets) = prompt_witnesses(version)?;
     for (did, secret) in new_secrets {
         secrets.witnesses.insert(did, secret);
     }
@@ -1247,7 +1199,7 @@ fn prompt_modify_witness_nodes(
     witnesses: &[Witness],
     threshold: u32,
     secrets: &mut UpdateSecrets,
-    v1_1: bool,
+    version: Version,
 ) -> Result<Vec<Witness>, DIDWebVHError> {
     let theme = ColorfulTheme::default();
     let mut new_witnesses = Vec::new();
@@ -1288,7 +1240,7 @@ fn prompt_modify_witness_nodes(
             };
 
             for i in 0..count {
-                let (did, key) = generate_signing_key(v1_1, &format!("witness #{i:02}"))?;
+                let (did, key) = generate_signing_key(version, &format!("witness #{i:02}"))?;
                 println!(
                     "{} {}",
                     style(format!("Witness #{i:02}:")).color256(69),
@@ -1297,7 +1249,7 @@ fn prompt_modify_witness_nodes(
                 println!(
                     "\t{} {} {} {}",
                     style("publicKeyMultibase:").color256(69),
-                    style(public_multikey(&key, v1_1)?).color256(34),
+                    style(public_multikey(&key)?).color256(34),
                     style("privateKeyMultibase:").color256(69),
                     style(key.get_private_keymultibase().map_err(map_key_err)?).color256(214)
                 );
@@ -1575,19 +1527,55 @@ fn load_secrets_from_file(path: &str) -> Result<UpdateSecrets, DIDWebVHError> {
     Ok(secrets)
 }
 
-// ─────────────────────── did:webvh v1.1 and v2.0 ───────────────────────
+// ─────────────────────── did:webvh v2.0 and upgrades ───────────────────────
 
 /// Are updates to the DID (as of `entry`) authorized by `nextKeyHashes` alone,
-/// as from did:webvh v1.1?
+/// as in did:webvh v2.0?
 fn commits_to_keys(entry: &LogEntryState) -> bool {
     entry
         .validated_parameters
         .method
         .unwrap_or_default()
-        .is_v1_1_or_later()
+        .is_v2_0_or_later()
 }
 
-/// The keys to sign an entry from v1.1 on: the user picks from the secrets whose
+/// The key to sign a v1.0 or v1.1 entry: the first of `keys`, or once the log
+/// (validated up to `previous`) has a post-quantum proof, the first
+/// post-quantum one, as v1.1 requires.
+fn update_key_signer<'a>(
+    keys: &[Multibase],
+    previous: &Parameters,
+    secrets: &'a UpdateSecrets,
+) -> Result<&'a Secret, DIDWebVHError> {
+    if keys.is_empty() {
+        return Err(DIDWebVHError::ParametersError(
+            "No active update keys are available to sign this update. A deactivated DID \
+             cannot be updated, and at least one authorization key must be selected."
+                .to_string(),
+        ));
+    }
+    let version = previous.method.unwrap_or_default();
+    keys.iter()
+        .filter_map(|key| secrets.find_by_public_key(key.as_str()))
+        .find(|secret| {
+            !previous.post_quantum_proof_seen
+                || version
+                    .suite_for_key(secret.get_key_type())
+                    .is_some_and(crate::key_auth::is_post_quantum_suite)
+        })
+        .ok_or_else(|| {
+            DIDWebVHError::ParametersError(
+                if previous.post_quantum_proof_seen {
+                    "No secret found for a post-quantum update key, which this DID now needs"
+                } else {
+                    "No secret found for any active update key"
+                }
+                .to_string(),
+            )
+        })
+}
+
+/// The keys to sign a v2.0 entry: the user picks from the secrets whose
 /// hash is in the active `nextKeyHashes`.
 fn select_committed_signers(
     params: &Parameters,
@@ -1612,7 +1600,7 @@ fn select_committed_signers(
         .iter()
         .map(|k| {
             let kt = k.get_key_type();
-            public_multikey(k, true).map(|mk| format!("{kt:?} {mk:.40}…"))
+            public_multikey(k).map(|mk| format!("{kt:?} {mk:.40}…"))
         })
         .collect::<Result<_, _>>()?;
     let defaults = vec![true; available.len()];
@@ -1634,14 +1622,15 @@ fn select_committed_signers(
     Ok(selected.into_iter().map(|i| available[i].clone()).collect())
 }
 
-/// Parameter changes for an entry from v1.1 on: optionally commit to new next keys,
-/// then portability, witnesses, watchers and TTL as in v1.0.
+/// Parameter changes for a v2.0 entry: optionally commit to new next keys,
+/// then portability, witnesses, watchers and TTL as in earlier versions.
 fn prompt_update_parameters_committed(
     old_entry: &LogEntryState,
     secrets: &mut UpdateSecrets,
 ) -> Result<Parameters, DIDWebVHError> {
     let mut new_params = Parameters::default();
     let old = &old_entry.validated_parameters;
+    let version = old.method.unwrap_or_default();
 
     println!(
         "{}",
@@ -1656,7 +1645,7 @@ fn prompt_update_parameters_committed(
         "Commit to new next keys (replacing the current list)?",
         true,
     )? {
-        let hashes = prompt_create_next_key_hashes_for_update(secrets, true)?;
+        let hashes = prompt_create_next_key_hashes_for_update(secrets, version)?;
         new_params.next_key_hashes = Some(Arc::new(hashes));
     }
 
@@ -1665,7 +1654,7 @@ fn prompt_update_parameters_committed(
     {
         new_params.portable = Some(false);
     }
-    prompt_modify_witness_params(old.witness.clone(), &mut new_params, secrets, true)?;
+    prompt_modify_witness_params(old.witness.clone(), &mut new_params, secrets, version)?;
     prompt_modify_watcher_params(old.watchers.clone(), &mut new_params)?;
     prompt_modify_ttl(&old.ttl, &mut new_params)?;
     if old.heartbeat.is_none() && old.method.unwrap_or_default().is_v2_0_or_later() {
@@ -1674,8 +1663,8 @@ fn prompt_update_parameters_committed(
     Ok(new_params)
 }
 
-/// Upgrade the DID to `version`: signed under the rules of its current
-/// version, committing to new next keys.
+/// Upgrade the DID to `version`, signed under the rules of its current
+/// version. v2.0 needs new next keys; v1.1 only if pre-rotation is active.
 async fn do_upgrade(
     webvh_state: &mut DIDWebVHState,
     secrets: &mut UpdateSecrets,
@@ -1685,10 +1674,10 @@ async fn do_upgrade(
         .log_entries()
         .last()
         .ok_or_else(|| DIDWebVHError::LogEntryError("No log entries found".to_string()))?;
-    let from_v1_0 = !commits_to_keys(last_entry);
     let params = &last_entry.validated_parameters;
     let current = params.method.unwrap_or_default();
     version.ensure_supported()?;
+    let to_v2_0 = version.is_v2_0_or_later();
     if version.as_f32() <= current.as_f32() {
         return Err(DIDWebVHError::ParametersError(format!(
             "this DID is already at {current}: it cannot be upgraded to {version}"
@@ -1699,14 +1688,16 @@ async fn do_upgrade(
         "The SCID stays the same. Resolvers that do not support {version} will stop \
          resolving this DID."
     );
-    if from_v1_0 {
+    if to_v2_0 {
         notes.push_str(
             " updateKeys is dropped: from now on, only keys committed in nextKeyHashes \
-             can sign.",
+             can sign. The implicit #files and #whois services are no longer added.",
         );
-    }
-    if version.is_v2_0_or_later() {
-        notes.push_str(" The implicit #files and #whois services are no longer added.");
+    } else {
+        notes.push_str(
+            " The next entries may use ML-DSA (post-quantum) keys. Once one has a \
+             post-quantum proof, every later one must.",
+        );
     }
     println!(
         "\n{}\n\t{}",
@@ -1718,31 +1709,16 @@ async fn do_upgrade(
     }
 
     // Signers, under the rules of the current version.
-    let signers: Vec<Secret> = if !from_v1_0 {
-        select_committed_signers(params, secrets)?
-    } else if params.pre_rotation_active {
+    let signers: Vec<Secret> = if params.pre_rotation_active {
         select_update_keys_from_next_hashes(&params.next_key_hashes, secrets)?
     } else {
-        let key = params.active_update_keys.first().ok_or_else(|| {
-            DIDWebVHError::ParametersError("No active update key available".to_string())
-        })?;
-        vec![
-            secrets
-                .find_by_public_key(key.as_str())
-                .ok_or_else(|| {
-                    DIDWebVHError::ParametersError(format!("No secret found for update key: {key}"))
-                })?
-                .clone(),
-        ]
+        vec![update_key_signer(&params.active_update_keys, params, secrets)?.clone()]
     };
 
-    // Required when coming from v1.0 without pre-rotation.
-    let hashes = if from_v1_0
-        || prompt_confirm(
-            "Commit to new next keys (replacing the current list)?",
-            true,
-        )? {
-        Some(prompt_create_next_key_hashes_for_update(secrets, true)?)
+    // Always required for v2.0 unless pre-rotation is active; for v1.1, only if
+    // it is.
+    let hashes = if to_v2_0 || params.pre_rotation_active {
+        Some(prompt_create_next_key_hashes_for_update(secrets, version)?)
     } else {
         None
     };

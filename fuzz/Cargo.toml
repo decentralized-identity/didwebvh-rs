@@ -26,7 +26,7 @@ path = ".."
 # Default features off: we only need the `arbitrary` surface, not the network
 # stack, for fuzzing the in-memory verifier.
 default-features = false
-features = ["arbitrary", "experimental-v1_1", "experimental-v2_0"]
+features = ["arbitrary", "experimental-v2_0"]
 
 # Keep some debug info for useful crash backtraces without killing throughput.
 [profile.release]
