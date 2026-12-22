@@ -124,6 +124,16 @@ impl WebVHURL {
             None => (parts[1].to_string(), None),
         };
 
+        // `encoded-domain-label` allows only ASCII letters, digits, `-` and
+        // percent-encoding, so an internationalised label must arrive
+        // percent-encoded. `url::Host::parse` would apply IDNA to raw Unicode
+        // and accept it.
+        if !domain.is_ascii() {
+            return Err(DIDWebVHError::InvalidMethodIdentifier(format!(
+                "Invalid URL: domain ({domain}) must be ASCII; percent-encode internationalised labels",
+            )));
+        }
+
         Self::reject_ip_address(&domain)?;
 
         let mut path = String::new();
@@ -295,7 +305,7 @@ impl WebVHURL {
     /// link-local address later.
     fn reject_ip_address(domain: &str) -> Result<(), DIDWebVHError> {
         match url::Host::parse(domain) {
-            Ok(url::Host::Domain(_)) => Ok(()),
+            Ok(url::Host::Domain(ascii)) => Self::check_dns_lengths(&ascii),
             Ok(url::Host::Ipv4(ip)) => Err(DIDWebVHError::InvalidMethodIdentifier(format!(
                 "Invalid URL: IP addresses are not allowed, use a domain name instead: {ip}",
             ))),
@@ -306,6 +316,26 @@ impl WebVHURL {
                 "Invalid URL: host ({domain}) is not a valid domain name: {err}",
             ))),
         }
+    }
+
+    /// did:webvh v1.0 requires every DNS label to be 1 to 63 octets after
+    /// IDNA processing, and the whole name to fit the 253-octet DNS text
+    /// limit. `url::Host::parse` checks neither. A single trailing dot (the
+    /// root label) is left to the host policy, which blocks `localhost.`.
+    fn check_dns_lengths(domain: &str) -> Result<(), DIDWebVHError> {
+        let domain = domain.strip_suffix('.').unwrap_or(domain);
+        if domain.len() > 253 {
+            return Err(DIDWebVHError::InvalidMethodIdentifier(format!(
+                "Invalid URL: domain name is {} octets; the limit is 253",
+                domain.len(),
+            )));
+        }
+        if let Some(label) = domain.split('.').find(|l| l.is_empty() || l.len() > 63) {
+            return Err(DIDWebVHError::InvalidMethodIdentifier(format!(
+                "Invalid URL: DNS label ({label:?}) must be 1 to 63 octets",
+            )));
+        }
+        Ok(())
     }
 
     /// Parses URL query parameters and returns:
@@ -688,6 +718,48 @@ mod tests {
                 "{did} should be rejected"
             );
         }
+    }
+
+    /// Matches the `negative-raw-unicode-domain` vector in didwebvh-test-suite.
+    /// The percent-encoded form of the same name stays valid.
+    #[test]
+    fn url_rejects_raw_unicode_domain() {
+        for did in [
+            "did:webvh:scid:b\u{fc}cher.example.com",
+            "did:webvh:scid:\u{7528}\u{6237}.example.jp",
+        ] {
+            let err = WebVHURL::parse_did_url(did).expect_err("must be rejected at parse time");
+            assert!(err.to_string().contains("must be ASCII"), "{did} -> {err}");
+        }
+        assert!(WebVHURL::parse_did_url("did:webvh:scid:b%C3%BCcher.example.com").is_ok());
+    }
+
+    /// Matches the `negative-dns-label-too-long` vector in didwebvh-test-suite.
+    #[test]
+    fn url_enforces_dns_label_and_name_lengths() {
+        let did = |domain: &str| format!("did:webvh:scid:{domain}");
+        let label = |n: usize| "a".repeat(n);
+
+        assert!(WebVHURL::parse_did_url(&did(&format!("{}.example.com", label(62)))).is_ok());
+        assert!(WebVHURL::parse_did_url(&did(&format!("{}.example.com", label(63)))).is_ok());
+        let err = WebVHURL::parse_did_url(&did(&format!("{}.example.com", label(64))))
+            .expect_err("a 64-octet label must be rejected");
+        assert!(err.to_string().contains("1 to 63 octets"), "{err}");
+
+        // Four 63-octet labels joined by dots are 255 octets; trim to the limit.
+        let name = |len: usize| {
+            let full = [label(63), label(63), label(63), label(63)].join(".");
+            full[full.len() - len..].trim_start_matches('.').to_string()
+        };
+        assert_eq!(name(253).len(), 253);
+        assert!(WebVHURL::parse_did_url(&did(&name(252))).is_ok());
+        assert!(WebVHURL::parse_did_url(&did(&name(253))).is_ok());
+        let err = WebVHURL::parse_did_url(&did(&name(254)))
+            .expect_err("a 254-octet name must be rejected");
+        assert!(err.to_string().contains("limit is 253"), "{err}");
+
+        assert!(WebVHURL::parse_did_url("did:webvh:scid:example..com").is_err());
+        assert!(WebVHURL::parse_did_url("did:webvh:scid:example.com.").is_ok());
     }
 
     #[test]

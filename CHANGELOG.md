@@ -2,6 +2,18 @@
 
 ## Unreleased
 
+#### Fixed
+
+- **A DID's domain must be ASCII, with DNS-legal label lengths.** The
+  did:webvh v1.0 `encoded-domain-label` allows only ASCII letters, digits,
+  `-` and percent-encoding, so a raw Unicode domain is now refused as
+  `InvalidMethodIdentifier` instead of being converted through IDNA. The
+  percent-encoded form still resolves. After IDNA, every label must be 1 to
+  63 octets and the name at most 253, which `url::Host::parse` did not check.
+  This applies to DIDs and to HTTP URLs passed to `parse_url`. It matches the
+  `negative-raw-unicode-domain` and `negative-dns-label-too-long` vectors in
+  didwebvh-test-suite.
+
 ### Release 0.11.1 — drop the serde_with dependency
 
 #### Changed

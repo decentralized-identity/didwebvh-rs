@@ -537,7 +537,8 @@ mod tests {
             "did:webvh:QmS:LOCALHOST%3A8000",
             "did:webvh:QmS:localhost.%3A8000",
             "did:webvh:QmS:local%68ost%3A8000",
-            "did:webvh:QmS:ｌｏｃａｌｈｏｓｔ%3A8000",
+            // Fullwidth "localhost", percent-encoded: raw Unicode is not a valid DID.
+            "did:webvh:QmS:%EF%BD%8C%EF%BD%8F%EF%BD%83%EF%BD%81%EF%BD%8C%EF%BD%88%EF%BD%8F%EF%BD%93%EF%BD%94%3A8000",
             "did:webvh:QmS:svc.localhost",
             "did:webvh:QmS:printer.local",
             "did:webvh:QmS:metadata.google.internal",
