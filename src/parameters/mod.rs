@@ -8,19 +8,22 @@
 //! - CommonParameterSpec: A generic common representation of the latest Parameter specification
 
 use crate::{
-    DIDWebVHError, Multibase, Version, key_auth, parameters::spec_1_0::Parameters1_0,
-    witness::Witnesses,
+    DIDWebVHError, Multibase, Version, heartbeat::Heartbeat, key_auth,
+    parameters::spec_1_0::Parameters1_0, witness::Witnesses,
 };
 use affinidi_secrets_resolver::secrets::Secret;
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeSet;
 use std::sync::Arc;
 use tracing::debug;
 
 pub(crate) mod double_option;
+mod key_history;
 pub(crate) mod spec_1_0;
 pub(crate) mod spec_1_0_pre;
 pub(crate) mod spec_1_1;
+pub(crate) mod spec_2_0;
+
+pub use key_history::KeyHistory;
 
 /// Parameters for WebVH DIDs
 #[derive(Clone, Default, Debug, Serialize, Deserialize)]
@@ -71,6 +74,12 @@ pub struct Parameters {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub ttl: Option<u32>,
 
+    /// did:webvh v2.0 only: how long after each entry the next one must be
+    /// published, as an ISO 8601 duration (`P30D`). A DID that misses it is
+    /// deactivated for good. It cannot be changed or removed once set.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub heartbeat: Option<Arc<String>>,
+
     /// Is key pre-rotation active?
     #[serde(skip)]
     #[cfg_attr(feature = "arbitrary", arbitrary(default))]
@@ -88,18 +97,17 @@ pub struct Parameters {
     #[cfg_attr(feature = "arbitrary", arbitrary(default))]
     pub active_witness: Option<Arc<Witnesses>>,
 
-    /// `nextKeyHashes`-format hashes of the DID's *used keys* up to and
-    /// including this entry: every key that has signed an entry's proof and,
-    /// for a DID upgraded from v1.0, every key in a v1.0 `updateKeys`. A
-    /// v1.1 `nextKeyHashes` may never contain one. Populated during
-    /// validation, only when built with `experimental-v1_1`.
+    /// The keys the DID has used up to and including this entry. Their
+    /// hashes may not appear in a later v1.1 or v2.0 `nextKeyHashes`.
+    /// Populated during validation, only when built with `experimental-v1_1`
+    /// or `experimental-v2_0`.
     #[serde(skip)]
     #[cfg_attr(feature = "arbitrary", arbitrary(default))]
-    pub used_key_hashes: Arc<BTreeSet<String>>,
+    pub key_history: KeyHistory,
 
     /// Has this or an earlier entry had a proof using a post-quantum
-    /// cryptosuite? From then on, every v1.1 entry must have one. Populated
-    /// during validation, only when built with `experimental-v1_1`.
+    /// cryptosuite? From then on, every v1.1 or v2.0 entry must have one.
+    /// Populated during validation, like `key_history`.
     #[serde(skip)]
     #[cfg_attr(feature = "arbitrary", arbitrary(default))]
     pub post_quantum_proof_seen: bool,
@@ -143,6 +151,7 @@ impl Parameters {
             watchers: None,
             deactivated: false,
             ttl: None,
+            heartbeat: None,
         }
     }
 
@@ -175,18 +184,21 @@ impl Parameters {
             diff.portable = self.portable;
         }
 
-        // did:webvh v1.1 has no updateKeys and no pre-rotation mode.
-        let v1_1 = self
-            .method
-            .or(old_params.method)
-            .unwrap_or_default()
-            .is_v1_1_or_later();
-        if v1_1 {
+        let version = self.method.or(old_params.method).unwrap_or_default();
+        self.require_heartbeat_support(version)?;
+        if self.heartbeat != old_params.heartbeat {
+            diff.heartbeat = self.heartbeat.clone();
+        }
+
+        // did:webvh v1.1 and later have no updateKeys and no pre-rotation mode.
+        if version.is_v1_1_or_later() {
             if self.update_keys.is_some() {
                 return Err(DIDWebVHError::parameter(
                     "updateKeys",
-                    "is not used in did:webvh:1.1 (keys are authorized by nextKeyHashes); \
-                     clear it",
+                    format!(
+                        "is not used in {version} (keys are authorized by nextKeyHashes); \
+                         clear it"
+                    ),
                 ));
             }
             return self.diff_v1_1_tail(old_params, diff);
@@ -258,7 +270,7 @@ impl Parameters {
         Ok(diff)
     }
 
-    /// The rest of [`Self::diff`] for a did:webvh v1.1 entry: no
+    /// The rest of [`Self::diff`] for a did:webvh v1.1 or v2.0 entry: no
     /// `updateKeys`, and none of v1.0's pre-rotation rules (deactivation is
     /// allowed whatever `nextKeyHashes` holds).
     fn diff_v1_1_tail(
@@ -411,13 +423,15 @@ impl Parameters {
             )));
         }
         new_parameters.method = Some(method);
+        self.require_heartbeat_support(method)?;
+        new_parameters.heartbeat = self.next_heartbeat(previous)?;
         if let Some(previous) = previous {
-            new_parameters.used_key_hashes = previous.used_key_hashes.clone();
+            new_parameters.key_history = previous.key_history.clone();
             new_parameters.post_quantum_proof_seen = previous.post_quantum_proof_seen;
         }
 
         if method.is_v1_1_or_later() {
-            self.validate_keys_v1_1(previous, &mut new_parameters)?;
+            self.validate_keys_v1_1(method, previous, &mut new_parameters)?;
         } else {
             // Validate and process nextKeyHashes
             match &self.next_key_hashes {
@@ -595,9 +609,17 @@ impl Parameters {
                         new_parameters.active_witness = previous.witness.clone();
                     } else {
                         // Replace witness with the new value
-                        witnesses.validate()?;
+                        witnesses.validate_for(method)?;
                         new_parameters.witness = Some(witnesses.clone());
                         new_parameters.active_witness = previous.witness.clone();
+                        // v1.1 on: "If the witness parameter is updated from
+                        // {} [...] the change is immediately active" and this
+                        // entry must be witnessed. v1.0 says the same, but
+                        // this crate has never enforced it there, and doing
+                        // so now would refuse logs it already accepted.
+                        if method.is_v1_1_or_later() && previous.witness.is_none() {
+                            new_parameters.active_witness = Some(witnesses.clone());
+                        }
                     }
                 }
             }
@@ -615,37 +637,10 @@ impl Parameters {
                         new_parameters.witness = None;
                     } else {
                         // Replace witness with the new value
-                        witnesses.validate()?;
+                        witnesses.validate_for(method)?;
                         new_parameters.witness = Some(witnesses.clone());
                         new_parameters.active_witness = Some(witnesses.clone());
                     }
-                }
-            }
-        }
-
-        // v1.1: a witness `id` is the did:key of a key type v1.1 permits,
-        // in that key type's one multikey encoding. That covers the list this
-        // entry sets and the list it inherits, and also the witnesses active
-        // before it, who must witness this entry with v1.1 proofs. An upgrade
-        // from v1.0 therefore needs v1.0 witnesses that v1.1 permits.
-        if method.is_v1_1_or_later() {
-            if let Some(witnesses) = &new_parameters.active_witness {
-                for w in witnesses.witnesses().into_iter().flatten() {
-                    Self::validate_witness_key_v1_1(w.id.as_str()).map_err(|e| {
-                        DIDWebVHError::parameter(
-                            "witness",
-                            format!(
-                                "{e}. The witnesses active before this entry must witness it \
-                                 under did:webvh:1.1; replace them in a did:webvh:1.0 entry \
-                                 before upgrading"
-                            ),
-                        )
-                    })?;
-                }
-            }
-            if let Some(witnesses) = &new_parameters.witness {
-                for w in witnesses.witnesses().into_iter().flatten() {
-                    Self::validate_witness_key_v1_1(w.id.as_str())?;
                 }
             }
         }
@@ -709,10 +704,60 @@ impl Parameters {
         Ok(new_parameters)
     }
 
-    /// The did:webvh v1.1 key rules for an entry's parameters (§Authorized
-    /// Keys, §Upgrading from v1.0 to v1.1):
+    /// The heartbeat in force after this entry: the previous entry's, or the
+    /// one this entry sets. "Once set, it MUST NOT be changed or removed";
+    /// repeating the same value is allowed.
+    fn next_heartbeat(
+        &self,
+        previous: Option<&Parameters>,
+    ) -> Result<Option<Arc<String>>, DIDWebVHError> {
+        let inherited = previous.and_then(|p| p.heartbeat.as_ref());
+        let Some(heartbeat) = &self.heartbeat else {
+            return Ok(inherited.cloned());
+        };
+        Heartbeat::parse(heartbeat)?;
+        if inherited.is_some_and(|h| h != heartbeat) {
+            return Err(DIDWebVHError::parameter(
+                "heartbeat",
+                "cannot be changed or removed once set",
+            ));
+        }
+        Ok(Some(heartbeat.clone()))
+    }
+
+    /// `heartbeat` exists from did:webvh v2.0 on.
+    fn require_heartbeat_support(&self, version: Version) -> Result<(), DIDWebVHError> {
+        if self.heartbeat.is_some() && version.as_f32() < 2.0 {
+            return Err(DIDWebVHError::parameter(
+                "heartbeat",
+                format!("is not a {version} parameter; it needs did:webvh:2.0"),
+            ));
+        }
+        Ok(())
+    }
+
+    /// When an entry stamped `version_time`, with these *validated*
+    /// parameters, needs a successor by. `None` if there is no heartbeat, if
+    /// the DID is deactivated (it needs no more entries), or if the deadline
+    /// is too far away to represent.
+    pub(crate) fn heartbeat_deadline(
+        &self,
+        version_time: std::time::SystemTime,
+    ) -> Option<std::time::SystemTime> {
+        if self.deactivated == Some(true) {
+            return None;
+        }
+        // Validation refused a heartbeat that does not parse.
+        Heartbeat::parse(self.heartbeat.as_ref()?)
+            .ok()?
+            .deadline(version_time)
+    }
+
+    /// The did:webvh v1.1 and v2.0 key rules for an entry's parameters (§Authorized
+    /// Keys, §Upgrading from v1.0):
     ///
     /// - `updateKeys` is not allowed;
+    /// - `nextKeyHashes` items are unique, and hashes of the permitted form;
     /// - the first entry must set `nextKeyHashes` (its own signing keys are
     ///   bound into the SCID, checked when its proofs are verified);
     /// - a later entry may omit `nextKeyHashes`, and the previous value stays
@@ -725,19 +770,19 @@ impl Parameters {
     /// when the proofs are verified.
     fn validate_keys_v1_1(
         &self,
+        version: Version,
         previous: Option<&Parameters>,
         new_parameters: &mut Parameters,
     ) -> Result<(), DIDWebVHError> {
         if self.update_keys.is_some() {
-            return Err(DIDWebVHError::ParametersError(
-                "updateKeys must not be included in a did:webvh:1.1 Log Entry".to_string(),
-            ));
+            return Err(DIDWebVHError::ParametersError(format!(
+                "updateKeys must not be included in a {version} Log Entry"
+            )));
         }
         new_parameters.update_keys = None;
         new_parameters.active_update_keys = Arc::new(Vec::new());
         new_parameters.pre_rotation_active = false;
 
-        // The v1.1 schema: nextKeyHashes items are unique.
         if let Some(next_key_hashes) = &self.next_key_hashes {
             let mut seen = std::collections::BTreeSet::new();
             if let Some(dup) = next_key_hashes.iter().find(|h| !seen.insert(h.as_str())) {
@@ -745,14 +790,22 @@ impl Parameters {
                     "nextKeyHashes lists {dup} more than once"
                 )));
             }
+            if let Some(bad) = next_key_hashes
+                .iter()
+                .find(|h| !key_auth::is_key_hash(h.as_str()))
+            {
+                return Err(DIDWebVHError::ParametersError(format!(
+                    "nextKeyHashes item {bad} is not a base58btc SHA-256 multihash (Qm...), \
+                     the hash {version} permits"
+                )));
+            }
         }
 
         let Some(previous) = previous else {
             let Some(next_key_hashes) = &self.next_key_hashes else {
-                return Err(DIDWebVHError::ParametersError(
-                    "nextKeyHashes must be provided on the first did:webvh:1.1 Log Entry"
-                        .to_string(),
-                ));
+                return Err(DIDWebVHError::ParametersError(format!(
+                    "nextKeyHashes must be provided on the first {version} Log Entry"
+                )));
             };
             new_parameters.next_key_hashes = Some(next_key_hashes.clone());
             return Ok(());
@@ -763,21 +816,19 @@ impl Parameters {
         match &self.next_key_hashes {
             Some(next_key_hashes) => {
                 if needs_new_hashes && next_key_hashes.is_empty() {
-                    return Err(DIDWebVHError::ParametersError(
-                        "the entry upgrading a DID to did:webvh:1.1 must set a non-empty \
+                    return Err(DIDWebVHError::ParametersError(format!(
+                        "the entry upgrading a DID to {version} must set a non-empty \
                          nextKeyHashes when v1.0 pre-rotation was not active"
-                            .to_string(),
-                    ));
+                    )));
                 }
                 new_parameters.next_key_hashes = Some(next_key_hashes.clone());
             }
             None => {
                 if needs_new_hashes {
-                    return Err(DIDWebVHError::ParametersError(
-                        "the entry upgrading a DID to did:webvh:1.1 must set nextKeyHashes \
+                    return Err(DIDWebVHError::ParametersError(format!(
+                        "the entry upgrading a DID to {version} must set nextKeyHashes \
                          when v1.0 pre-rotation was not active"
-                            .to_string(),
-                    ));
+                    )));
                 }
                 // Carried forward from `previous` at the top of `validate`.
             }
@@ -787,7 +838,7 @@ impl Parameters {
 
     /// Whether any key could sign a later entry, for *validated* parameters
     /// (from [`Self::validate`]). `false` once the DID is deactivated, or
-    /// when no key is authorized: under v1.1 an empty `nextKeyHashes`; under
+    /// when no key is authorized: from v1.1 on, an empty `nextKeyHashes`; under
     /// v1.0 an empty `updateKeys` with pre-rotation off.
     pub fn is_updatable(&self) -> bool {
         if self.deactivated == Some(true) {
@@ -800,68 +851,55 @@ impl Parameters {
         }
     }
 
-    /// A v1.1 witness `id`: a did:key (or bare multikey) whose key type v1.1
-    /// permits (Ed25519, ML-DSA-44, ML-DSA-65), in its canonical encoding.
-    fn validate_witness_key_v1_1(id: &str) -> Result<(), DIDWebVHError> {
-        let multikey = id.strip_prefix("did:key:").unwrap_or(id);
-        let key =
-            key_auth::ProofKey::from_verification_method(&format!("did:key:{multikey}#{multikey}"))
-                .map_err(|e| DIDWebVHError::parameter("witness", format!("witness ({id}): {e}")))?;
-        if Version::V1_1.suite_for_key(key.key_type).is_none() {
-            return Err(DIDWebVHError::parameter(
-                "witness",
-                format!(
-                    "witness ({id}) is a {:?} key, which did:webvh:1.1 does not permit",
-                    key.key_type
-                ),
-            ));
-        }
-        key.require_canonical()
-            .map_err(|e| DIDWebVHError::parameter("witness", format!("witness ({id}): {e}")))
-    }
-
-    /// Records the keys that signed an entry and enforces the v1.1 rules that
+    /// Records the keys that signed an entry and enforces the v1.1+ rules that
     /// depend on them. Call on the entry's *validated* parameters (`self`,
     /// from [`Self::validate`]), with the entry's own parameters as written
     /// (`entry`), the canonical multikeys of its signing keys, and whether
     /// any of its proofs uses a post-quantum cryptosuite.
     ///
-    /// - The signing keys become used keys, as does every key in a v1.0
+    /// - The signing keys become used and revealed keys. A used key is also
+    ///   every key in a v1.0
     ///   entry's `updateKeys` (§Upgrading: "Every key in the updateKeys of
     ///   any v1.0 entry is a used key").
-    /// - A v1.1 entry that sets `nextKeyHashes` may not include the hash of a
+    /// - An entry that sets `nextKeyHashes` may not include the hash of a
     ///   used key — including one that signs this entry.
-    /// - Once an entry has had a post-quantum proof, every later v1.1 entry
+    /// - Once an entry has had a post-quantum proof, every later entry
     ///   must have one.
     ///
-    /// A no-op without the `experimental-v1_1` feature: no v1.1 entry can be
-    /// processed then, and v1.0 processing is left exactly as it was.
+    /// A no-op without the `experimental-v1_1` or `experimental-v2_0`
+    /// feature: only v1.0 entries can be processed then, and their processing
+    /// is left exactly as it was.
     pub(crate) fn record_proof_keys(
         &mut self,
         entry: &Parameters,
         signing_keys: &[String],
         has_post_quantum_proof: bool,
     ) -> Result<(), DIDWebVHError> {
-        if !cfg!(feature = "experimental-v1_1") {
+        if !cfg!(any(
+            feature = "experimental-v1_1",
+            feature = "experimental-v2_0"
+        )) {
             return Ok(());
         }
         let v1_1 = self.method.unwrap_or_default().is_v1_1_or_later();
 
-        let mut used = (*self.used_key_hashes).clone();
-        for key in signing_keys {
-            used.insert(key_auth::key_hash(key));
-        }
-        if !v1_1 && let Some(update_keys) = &entry.update_keys {
-            for key in update_keys.iter() {
-                used.insert(key_auth::key_hash(&key_auth::canonical_or_raw(
-                    key.as_str(),
-                )));
-            }
-        }
+        let signers = signing_keys
+            .iter()
+            .map(|key| (key_auth::key_hash(key), Some(key.clone())));
+        let update_keys = entry
+            .update_keys
+            .iter()
+            .filter(|_| !v1_1)
+            .flat_map(|keys| keys.iter())
+            .map(|key| {
+                let multikey = key_auth::canonical_or_raw(key.as_str());
+                (key_auth::key_hash(&multikey), None)
+            });
+        let used = self.key_history.with(signers.chain(update_keys));
 
         if v1_1
             && let Some(next_key_hashes) = &entry.next_key_hashes
-            && let Some(reused) = next_key_hashes.iter().find(|h| used.contains(h.as_str()))
+            && let Some(reused) = next_key_hashes.iter().find(|h| used.is_used(h.as_str()))
         {
             return Err(DIDWebVHError::ValidationError(format!(
                 "nextKeyHashes contains {reused}, the hash of a key that has already been \
@@ -878,7 +916,7 @@ impl Parameters {
             ));
         }
         self.post_quantum_proof_seen |= has_post_quantum_proof;
-        self.used_key_hashes = Arc::new(used);
+        self.key_history = used;
         Ok(())
     }
 
@@ -942,6 +980,9 @@ pub struct ParametersBuilder {
 
     /// time to live in seconds for a resolved DID document
     pub(crate) ttl: Option<u32>,
+
+    /// did:webvh v2.0 heartbeat, an ISO 8601 duration
+    pub(crate) heartbeat: Option<Arc<String>>,
 }
 
 impl ParametersBuilder {
@@ -1004,6 +1045,14 @@ impl ParametersBuilder {
         self
     }
 
+    /// did:webvh v2.0 only: publish a new entry at least this often, or the
+    /// DID is deactivated for good. An ISO 8601 duration such as `P30D`. It
+    /// cannot be changed or removed once an entry has set it.
+    pub fn with_heartbeat(&mut self, heartbeat: impl Into<String>) -> &mut Self {
+        self.heartbeat = Some(Arc::new(heartbeat.into()));
+        self
+    }
+
     /// Consume the builder and produce a [`Parameters`] instance.
     pub fn build(&mut self) -> Parameters {
         Parameters {
@@ -1019,7 +1068,8 @@ impl ParametersBuilder {
             ttl: self.ttl,
             active_update_keys: Arc::new(Vec::new()), // Will be set during validation
             active_witness: None,                     // Will be set during validation
-            used_key_hashes: Arc::default(),
+            heartbeat: self.heartbeat.clone(),
+            key_history: KeyHistory::default(),
             post_quantum_proof_seen: false,
         }
     }

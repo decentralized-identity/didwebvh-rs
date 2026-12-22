@@ -65,8 +65,8 @@ pub fn generate_did_key(key_type: KeyType) -> Result<(String, Secret), DIDWebVHE
 /// The did:key verification method (DID URL) for `multikey`, as this crate
 /// writes it: `did:key:<mk>#vm` for a base64url (ML-DSA) multikey, as
 /// [did-key-spec#78](https://github.com/w3c-ccg/did-key-spec/pull/78)
-/// specifies, otherwise `did:key:<mk>#<mk>`. Both forms are accepted when
-/// verifying.
+/// specifies, otherwise `did:key:<mk>#<mk>`. did:webvh 1.1 and later
+/// accept no other form.
 pub fn did_key_verification_method(multikey: &str) -> String {
     crate::key_auth::did_key_verification_method(multikey)
 }
@@ -77,21 +77,12 @@ pub fn did_key_verification_method(multikey: &str) -> String {
 /// — and return `(did, secret)` with `secret.id` set to the key's
 /// verification method (see [`did_key_verification_method`]).
 ///
-/// Use this for did:webvh v1.1 signing and witness keys. For classical key
-/// types it is the same as [`generate_did_key`]; for ML-DSA it differs only
-/// in the encoding ([`generate_did_key`] keeps base58btc, which did:webvh
-/// v1.0 logs built with `experimental-pqc` already use).
+/// The same as [`generate_did_key`], which now writes this encoding too.
 ///
 /// The `nextKeyHashes` value for the key is
 /// `secret.get_public_multikey_hash()`.
 pub fn generate_did_key_canonical(key_type: KeyType) -> Result<(String, Secret), DIDWebVHError> {
-    let (_, mut secret) = generate_did_key(key_type)?;
-    let mk = secret
-        .get_public_multikey()
-        .map_err(|e| DIDWebVHError::DIDError(format!("multikey encoding failed: {e}")))?;
-    let did = format!("did:key:{mk}");
-    secret.id = crate::key_auth::did_key_verification_method(&mk);
-    Ok((did, secret))
+    generate_did_key(key_type)
 }
 
 /// Classical suites (Ed25519, X25519, P-256/384, secp256k1): delegate to

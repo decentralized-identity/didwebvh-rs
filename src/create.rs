@@ -6,6 +6,7 @@
 
 use crate::{
     DIDWebVHError, DIDWebVHState, Signer, ensure_object_mut,
+    key_auth::witness_index_key,
     log_entry::{LogEntry, LogEntryMethods},
     log_entry_state::LogEntryState,
     parameters::Parameters,
@@ -290,6 +291,11 @@ pub async fn create_did<A: Signer, W: Signer>(
 
     // Optionally add did:web to alsoKnownAs
     if config.also_known_as_web {
+        if did_url.has_ip_host() {
+            return Err(DIDWebVHError::DIDError(
+                "did:web does not permit IP addresses, so this DID has no did:web form".to_string(),
+            ));
+        }
         add_web_also_known_as(&mut config.did_document, &webvh_did)?;
     }
 
@@ -479,7 +485,9 @@ fn build_alias_list(also_known_as: &Value, new_alias: &str) -> Result<Vec<Value>
 /// Sign witness proofs for a log entry using provided witness secrets (non-interactive).
 ///
 /// For each witness node in the active witnesses configuration, looks up the corresponding
-/// secret in `witness_secrets` (keyed by witness DID) and signs a proof.
+/// secret in `witness_secrets` (keyed by witness DID) and signs a proof. A
+/// witness identified by the hash of its key (did:webvh v1.1 and v2.0) is also
+/// matched by the key itself, so the map can stay keyed by DID.
 ///
 /// Returns `Ok(true)` if witness proofs were signed, `Ok(false)` if no witnesses configured.
 ///
@@ -517,7 +525,13 @@ pub async fn sign_witness_proofs<W: Signer>(
 
     for witness in witness_nodes {
         // Get signer for Witness
-        let Some(secret) = witness_secrets.get(witness.id.as_str()) else {
+        let secret = witness_secrets.get(witness.id.as_str()).or_else(|| {
+            let hash = witness.key_hash();
+            witness_secrets
+                .values()
+                .find(|s| witness_index_key(s.verification_method()) == hash)
+        });
+        let Some(secret) = secret else {
             return Err(DIDWebVHError::WitnessProofError(format!(
                 "Couldn't find secret for witness ({})",
                 witness.id

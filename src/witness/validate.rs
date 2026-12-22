@@ -35,7 +35,7 @@
  */
 
 use crate::{
-    DIDWebVHError,
+    DIDWebVHError, key_auth,
     log_entry::{PublicKey, enforce_witness_proof_shape},
     log_entry_state::LogEntryState,
     witness::{WitnessVerifyOptions, proofs::WitnessProofCollection},
@@ -76,13 +76,8 @@ impl WitnessProofCollection {
         // For each witness, check if there is a proof available
         let mut valid_proofs = 0;
         for w in witness_nodes {
-            // The spec verification method, then the pre-did-key-spec#78
-            // `#{mb}` form of a post-quantum witness key.
-            let did_key_vm = w.as_did_key();
-            let Some((proof_version_id, oldest_id, proof)) = self
-                .witness_version
-                .get(&did_key_vm)
-                .or_else(|| self.witness_version.get(&w.as_legacy_did_key()))
+            let witness_key = w.key_hash();
+            let Some((proof_version_id, oldest_id, proof)) = self.witness_version.get(&witness_key)
             else {
                 // No proof available for this witness, threshold will catch if too few proofs
                 debug!("No Witness proofs exist for witness ({})", w.id);
@@ -104,6 +99,22 @@ impl WitnessProofCollection {
                 continue;
             }
 
+            // The version of the entry the proof covers, whose rules apply to it.
+            let version = options.version_of(
+                proof_version_id,
+                log_entry
+                    .validated_parameters
+                    .method
+                    .unwrap_or_else(|| log_entry.log_entry.get_webvh_version()),
+            );
+            if version.is_v1_1_or_later()
+                && !key_auth::did_key_multikey(&proof.verification_method)
+                    .is_ok_and(|key| w.names_key(key))
+            {
+                debug!("Witness proof key is not the one witness ({}) names", w.id);
+                continue;
+            }
+
             debug!("oldest_id ({oldest_id}) vs. version_number ({version_number})",);
             match oldest_id.cmp(&version_number) {
                 std::cmp::Ordering::Greater => {
@@ -114,15 +125,11 @@ impl WitnessProofCollection {
                     // check it. Verify the signature here against the
                     // versionId the proof actually covers before counting
                     // it toward the threshold.
-                    // Held to the version of the entry the proof covers.
-                    let version = options.version_of(
-                        proof_version_id,
-                        log_entry
-                            .validated_parameters
-                            .method
-                            .unwrap_or_else(|| log_entry.log_entry.get_webvh_version()),
-                    );
                     enforce_witness_proof_shape(proof, version, options)?;
+                    if self.verified.contains(&witness_key) {
+                        valid_proofs += 1;
+                        continue;
+                    }
                     proof
                         .verify_with_public_key(
                             &json!({ "versionId": &**proof_version_id }),
@@ -142,6 +149,7 @@ impl WitnessProofCollection {
                         log_entry.get_version_id(),
                         w.id,
                     );
+                    self.verified.insert(witness_key);
                     valid_proofs += 1;
                     continue;
                 }
@@ -264,7 +272,8 @@ mod tests {
             }),
             validated_parameters: Parameters {
                 active_witness: None,
-                used_key_hashes: Arc::default(),
+                heartbeat: None,
+                key_history: crate::parameters::KeyHistory::default(),
                 post_quantum_proof_seen: false,
                 ..Default::default()
             },
@@ -298,7 +307,8 @@ mod tests {
             }),
             validated_parameters: Parameters {
                 active_witness: Some(Arc::new(witnesses)),
-                used_key_hashes: Arc::default(),
+                heartbeat: None,
+                key_history: crate::parameters::KeyHistory::default(),
                 post_quantum_proof_seen: false,
                 ..Default::default()
             },

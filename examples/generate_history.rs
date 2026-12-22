@@ -9,13 +9,14 @@
 //! 3. They swap a witness node once every 6 months (maintaining 3 threashold, 4 witnesses)
 //! 4. They swap a watcher node once every 6 months (maintaining 3 watchers)
 //!
-//! Try PQC with `--features experimental-pqc -- --key-type ml-dsa-44` to
+//! Try PQC with `--features experimental-v1_1 -- --key-type ml-dsa-44` to
 //! benchmark post-quantum signatures on a realistic history.
 //!
-//! Compare did:webvh v1.0 and the draft v1.1 on the same scenario with
-//! `--features experimental-v1_1 -- --spec v1.1` (add `experimental-pqc` for
-//! the ML-DSA key types). Under v1.1 there is no `updateKeys`: each month's
-//! signer is authorized by the hash committed the month before.
+//! Compare did:webvh v1.0 and the drafts v1.1 and v2.0 on the same scenario
+//! with `--features experimental-v1_1 -- --spec v1.1` or
+//! `--features experimental-v2_0 -- --spec v2.0`. Under both there is no
+//! `updateKeys`: each month's signer is authorized by the hash committed the
+//! month before.
 
 // Benchmarking / display math casts are intentional: timing results fit
 // easily in f64 even with precision loss, and entry-count loop counters
@@ -38,7 +39,7 @@ use clap::Parser;
 use console::style;
 use didwebvh_rs::{
     DIDWebVHState, Multibase, Version,
-    did_key::generate_did_key,
+    did_key::{did_key_verification_method, generate_did_key},
     parameters::Parameters,
     witness::{Witness, Witnesses},
 };
@@ -78,27 +79,36 @@ enum Spec {
     #[cfg(feature = "experimental-v1_1")]
     #[value(name = "v1.1")]
     V1_1,
+    /// did:webvh 2.0 (draft): as 1.1, and unchanged documents are left out.
+    #[cfg(feature = "experimental-v2_0")]
+    #[value(name = "v2.0")]
+    V2_0,
 }
 
 impl Spec {
-    fn is_v1_1(self) -> bool {
-        self != Spec::V1_0
+    fn method(self) -> Version {
+        match self {
+            Spec::V1_0 => Version::V1_0,
+            #[cfg(feature = "experimental-v1_1")]
+            Spec::V1_1 => Version::V1_1,
+            #[cfg(feature = "experimental-v2_0")]
+            Spec::V2_0 => Version::V2_0,
+        }
+    }
+
+    /// No `updateKeys`; keys and witnesses are named by hash.
+    fn is_v1_1_or_later(self) -> bool {
+        self.method().is_v1_1_or_later()
     }
 }
 
 #[derive(Parser, Debug)]
 #[command(version, about, long_about = None)]
 struct Args {
-    /// did:webvh version of the generated log. `v1.1` (draft) needs the
-    /// `experimental-v1_1` Cargo feature.
+    /// did:webvh version of the generated log. `v1.1` and `v2.0` (drafts)
+    /// need the `experimental-v1_1` and `experimental-v2_0` Cargo features.
     #[arg(long, value_enum, default_value_t = Spec::default())]
     spec: Spec,
-
-    /// v1.1 only: write ML-DSA did:key verification methods in the long form
-    /// `did:key:<mk>#<mk>` (as the did:webvh v1.1 draft does) instead of the
-    /// `#vm` fragment of did-key-spec#78. For size comparisons.
-    #[arg(long)]
-    long_fragment: bool,
 
     /// Number of LogEntries to generate (default: 120)
     #[arg(short, long, default_value_t = 120)]
@@ -113,19 +123,24 @@ struct Args {
     interactive: bool,
 
     /// Cryptographic suite used for update keys and witness signatures.
-    /// PQC options are gated on the `experimental-pqc` Cargo feature.
+    /// PQC options are gated on the `experimental-v1_1` and
+    /// `experimental-v2_0` Cargo features.
     #[arg(short = 'k', long, value_enum, default_value_t = Suite::default())]
     key_type: Suite,
 }
 
 #[tokio::main]
 pub async fn main() -> Result<()> {
-    #[allow(unused_mut)] // only the draft features change it
     let mut args: Args = Args::parse();
-    // did:webvh 1.0 permits Ed25519 only: a post-quantum suite needs 1.1.
-    #[cfg(feature = "experimental-v1_1")]
-    if args.spec == Spec::V1_0 && args.key_type.method().is_v1_1_or_later() {
-        args.spec = Spec::V1_1;
+    // did:webvh 1.0 permits Ed25519 only: a post-quantum suite needs 1.1 or 2.0.
+    if args.spec == Spec::V1_0 {
+        args.spec = match args.key_type.method() {
+            #[cfg(feature = "experimental-v1_1")]
+            Version::V1_1 => Spec::V1_1,
+            #[cfg(feature = "experimental-v2_0")]
+            Version::V2_0 => Spec::V2_0,
+            _ => Spec::V1_0,
+        };
     }
 
     // construct a subscriber that prints formatted traces to stdout
@@ -512,25 +527,30 @@ fn print_run_summary(
     );
 }
 
-/// A fresh key for `args`: under v1.1 in the encoding v1.1 requires
-/// (base64url for ML-DSA), with `secret.id` = `did:key:<mk>#<mk>`.
+/// A fresh key for `args`.
 fn new_key(args: &Args) -> Result<(String, Secret)> {
-    #[cfg(feature = "experimental-v1_1")]
-    if args.spec.is_v1_1() {
-        let (did, mut key) =
-            didwebvh_rs::did_key::generate_did_key_canonical(args.key_type.key_type())?;
-        if args.long_fragment {
-            let mk = key.get_public_multikey()?;
-            key.id = format!("did:key:{mk}#{mk}");
-        }
-        return Ok((did, key));
-    }
     Ok(generate_did_key(args.key_type.key_type())?)
+}
+
+/// A new witness, its secret stored under the witness id. From v1.1, that is
+/// the hash of its key.
+async fn new_witness(args: &Args, secrets: &mut SimpleSecretsResolver) -> Result<Witness> {
+    let (did, mut secret) = new_key(args)?;
+    let id = if args.spec.is_v1_1_or_later() {
+        secret.get_public_multikey_hash()?
+    } else {
+        did
+    };
+    secret.id.clone_from(&id);
+    secrets.insert(secret).await;
+    Ok(Witness {
+        id: Multibase::new(id),
+    })
 }
 
 /// The key's `nextKeyHashes` value for `args.spec`.
 fn key_hash(args: &Args, key: &Secret) -> Result<String> {
-    Ok(if args.spec.is_v1_1() {
+    Ok(if args.spec.is_v1_1_or_later() {
         key.get_public_multikey_hash()?
     } else {
         key.get_public_keymultibase_hash()?
@@ -601,11 +621,7 @@ async fn generate_did(
         let mut witness_nodes = Vec::new();
 
         for _ in 0..args.witnesses {
-            let (w_did, w_secret) = new_key(args)?;
-            secrets.insert(w_secret.clone()).await;
-            witness_nodes.push(Witness {
-                id: Multibase::new(w_did),
-            });
+            witness_nodes.push(new_witness(args, secrets).await?);
         }
         stats.witness_keys_generated += u64::from(args.witnesses);
 
@@ -618,9 +634,9 @@ async fn generate_did(
     };
 
     let mut builder = Parameters::new();
-    if args.spec.is_v1_1() {
-        // v1.1: the signer is bound into the SCID instead of `updateKeys`.
-        builder.with_method(Version::V1_1);
+    if args.spec.is_v1_1_or_later() {
+        // The signer is bound into the SCID instead of `updateKeys`.
+        builder.with_method(args.spec.method());
     } else {
         builder.with_update_keys(vec![signing_did1_secret.get_public_keymultibase()?]);
     }
@@ -651,7 +667,7 @@ async fn generate_did(
         .await?;
 
     // Witness LogEntry
-    witness_log_entry(didwebvh, secrets, stats, args).await?;
+    witness_log_entry(didwebvh, secrets, stats).await?;
 
     Ok(vec![next_key1, next_key2])
 }
@@ -660,7 +676,6 @@ async fn witness_log_entry(
     didwebvh: &mut DIDWebVHState,
     secrets: &SimpleSecretsResolver,
     stats: &mut Stats,
-    args: &Args,
 ) -> Result<()> {
     let (log_entries, witness_proofs) = didwebvh.log_entries_and_witness_proofs_mut();
     let log_entry = log_entries
@@ -681,23 +696,11 @@ async fn witness_log_entry(
     };
 
     for witness in witness_nodes {
-        let key = witness.id.as_str().split_at(8);
-        // Get secret for Witness: its id is the witness's verification method
-        // (`did:key:<mk>#vm` for an ML-DSA key under v1.1, else `#<mk>`).
-        #[cfg(feature = "experimental-v1_1")]
-        let vm = if args.long_fragment {
-            [witness.id.as_str(), "#", key.1].concat()
-        } else {
-            didwebvh_rs::did_key::did_key_verification_method(key.1)
-        };
-        #[cfg(not(feature = "experimental-v1_1"))]
-        let vm = {
-            let _ = args;
-            [witness.id.as_str(), "#", key.1].concat()
-        };
-        let Some(secret) = secrets.get_secret(&vm).await else {
+        let Some(mut secret) = secrets.get_secret(witness.id.as_str()).await else {
             bail!("Couldn't find secret for witness ({})!", witness.id)
         };
+
+        secret.id = did_key_verification_method(&secret.get_public_multikey()?);
 
         // Generate Signature
         let proof = DataIntegrityProof::sign(
@@ -748,8 +751,8 @@ async fn create_log_entry(
     ]));
 
     // v1.0: reveal this entry's update keys (they must hash into the previous
-    // nextKeyHashes). v1.1 has no updateKeys: the signer's hash is enough.
-    if !args.spec.is_v1_1() {
+    // nextKeyHashes). Later versions have none: the signer's hash is enough.
+    if !args.spec.is_v1_1_or_later() {
         let update_keys = previous_keys
             .iter()
             .map(|s| Multibase::new(s.get_public_keymultibase().unwrap()))
@@ -780,7 +783,7 @@ async fn create_log_entry(
         .await?;
 
     // Witness LogEntry
-    witness_log_entry(didwebvh, secrets, stats, args).await?;
+    witness_log_entry(didwebvh, secrets, stats).await?;
 
     Ok(vec![next_key1, next_key2])
 }
@@ -811,14 +814,11 @@ async fn swap_witness(
     // remove random witness
     new_witnesses.remove(rn);
 
-    let (new_witness_did, secret) = new_key(args)?;
-    secrets.insert(secret.clone()).await;
+    let new_witness = new_witness(args, secrets).await?;
     stats.witness_keys_generated += 1;
     stats.witness_swaps += 1;
 
-    new_witnesses.push(Witness {
-        id: Multibase::new(new_witness_did),
-    });
+    new_witnesses.push(new_witness);
 
     params.witness = Some(Arc::new(Witnesses::Value {
         threshold: threshold.to_owned(),

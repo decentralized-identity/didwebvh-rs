@@ -29,6 +29,7 @@ use crate::{
     log_entry_state::{LogEntryState, LogEntryValidationStatus},
     parameters::Parameters,
     url::WebVHURL,
+    v2_did::uppercase_percent_encoding,
     witness::proofs::WitnessProofCollection,
 };
 #[cfg(feature = "network")]
@@ -50,9 +51,15 @@ pub mod ssi_resolve;
 
 pub mod implicit; // WebVH specification implies specific Services for a DID Document
 
-/// Default maximum HTTP response size: 200 KB.
+/// Default maximum size of `did.jsonl`: 20 MiB, the size every did:webvh v1.1
+/// resolver must accept.
 #[cfg(feature = "network")]
-pub const DEFAULT_MAX_RESPONSE_BYTES: u64 = 200 * 1024;
+pub const DEFAULT_MAX_LOG_BYTES: u64 = 20 * 1024 * 1024;
+
+/// Default maximum size of `did-witness.json`: 1 MiB, the size every did:webvh
+/// v1.1 resolver must accept.
+#[cfg(feature = "network")]
+pub const DEFAULT_MAX_WITNESS_BYTES: u64 = 1024 * 1024;
 
 #[cfg(feature = "network")]
 const LOG_FILE: &str = "did.jsonl";
@@ -75,9 +82,14 @@ pub struct ResolveOptions {
     pub timeout: Option<Duration>,
     /// Download witnesses concurrently with log entries (default: false).
     pub eager_witness_download: bool,
-    /// Maximum allowed HTTP response body size in bytes (default: 200 KB).
-    /// Applies independently to each downloaded file (did.jsonl, did-witness.json).
-    pub max_response_bytes: u64,
+    /// Maximum size of `did.jsonl` in bytes (default: 20 MiB,
+    /// [`DEFAULT_MAX_LOG_BYTES`]). A larger file fails with
+    /// [`DIDWebVHError::ResponseTooLarge`]. The did:webvh v1.1 and v2.0 drafts
+    /// do not allow a lower limit.
+    pub max_log_bytes: u64,
+    /// Maximum size of `did-witness.json` in bytes (default: 1 MiB,
+    /// [`DEFAULT_MAX_WITNESS_BYTES`]).
+    pub max_witness_bytes: u64,
     /// Which hosts resolution may contact (default: [`HostPolicy::PublicOnly`]).
     ///
     /// Applied to every fetch (`did.jsonl`, `did-witness.json`), including
@@ -110,7 +122,8 @@ impl Default for ResolveOptions {
         Self {
             timeout: None,
             eager_witness_download: false,
-            max_response_bytes: DEFAULT_MAX_RESPONSE_BYTES,
+            max_log_bytes: DEFAULT_MAX_LOG_BYTES,
+            max_witness_bytes: DEFAULT_MAX_WITNESS_BYTES,
             host_policy: HostPolicy::PublicOnly,
             http_client: None,
         }
@@ -137,7 +150,8 @@ impl ResolveOptions {
 #[cfg(feature = "network")]
 #[derive(Clone, Copy)]
 struct FetchOptions {
-    max_bytes: u64,
+    max_log_bytes: u64,
+    max_witness_bytes: u64,
     host_policy: HostPolicy,
     /// Per-request timeout, used with a caller-supplied client.
     request_timeout: Option<Duration>,
@@ -184,9 +198,9 @@ impl DIDWebVH {
     async fn download_file(
         client: Client,
         url: Url,
+        max_bytes: u64,
         fetch: FetchOptions,
     ) -> Result<String, DIDWebVHError> {
-        let max_bytes = fetch.max_bytes;
         let url_str = url.to_string();
         let mut request = client.get(url);
         if let Some(timeout) = fetch.request_timeout {
@@ -282,7 +296,12 @@ impl DIDWebVH {
             }
         };
 
-        Self::download_file(client, file_url, fetch).await
+        let max_bytes = if file_name == WITNESS_FILE {
+            fetch.max_witness_bytes
+        } else {
+            fetch.max_log_bytes
+        };
+        Self::download_file(client, file_url, max_bytes, fetch).await
     }
 }
 
@@ -478,7 +497,7 @@ impl DIDWebVHState {
     /// * `did` — The DID to resolve (may include query parameters like `?versionId=...`).
     /// * `options` — Network options (timeout, eager witness download, max response size,
     ///   host policy, HTTP client). Use [`ResolveOptions::default()`] for secure defaults
-    ///   (10 s timeout, 200 KB limit, public hosts only).
+    ///   (10 s timeout, 20 MiB and 1 MiB size limits, public hosts only).
     ///
     /// # Host policy
     ///
@@ -490,6 +509,15 @@ impl DIDWebVHState {
     /// [`ResolveOptions::host_policy`] to [`HostPolicy::AllowPrivate`] to
     /// resolve such DIDs, for example `did:webvh:{SCID}:localhost%3A8000` in
     /// development.
+    ///
+    /// # Deactivation by a missed heartbeat
+    ///
+    /// A did:webvh v2.0 DID whose `heartbeat` was missed resolves
+    /// successfully with [`MetaData::deactivated`] set and no DID document:
+    /// the returned entry's `is_withheld()` is `true`, its `get_state()` is
+    /// `null` and its `get_did_document()` is an error. Versions published in
+    /// time can still be resolved with `?versionId=`, `?versionNumber=` or an
+    /// earlier `?versionTime=`.
     ///
     /// # Returned `LogEntry` vs. resolution-time DID Document
     ///
@@ -537,7 +565,8 @@ impl DIDWebVHState {
                     // only the name and literal checks apply here.
                     let client = options.http_client.clone().unwrap_or_default();
                     let fetch = FetchOptions {
-                        max_bytes: options.max_response_bytes,
+                        max_log_bytes: options.max_log_bytes,
+                        max_witness_bytes: options.max_witness_bytes,
                         host_policy: options.host_policy,
                         request_timeout: None,
                     };
@@ -571,7 +600,8 @@ impl DIDWebVHState {
                         (default_client(network_timeout, options.host_policy)?, None)
                     };
                     let fetch = FetchOptions {
-                        max_bytes: options.max_response_bytes,
+                        max_log_bytes: options.max_log_bytes,
+                        max_witness_bytes: options.max_witness_bytes,
                         host_policy: options.host_policy,
                         request_timeout,
                     };
@@ -675,12 +705,19 @@ impl DIDWebVHState {
         // Per spec (Read/Resolve step 6): the DID being resolved MUST match the
         // top-level `id` in at least one version of the DIDDoc.
         let resolved_did = parsed_did_url.to_did_base();
+        let exact_did = parsed_did_url.to_exact_did();
         let did_matches_any = self.log_entries.iter().any(|entry| {
-            entry
-                .get_state()
-                .get("id")
-                .and_then(|v| v.as_str())
-                .is_some_and(|id| id == resolved_did)
+            let Some(id) = entry.get_state().get("id").and_then(|v| v.as_str()) else {
+                return false;
+            };
+            if entry.get_webvh_version().as_f32() < 2.0 {
+                id == resolved_did
+            } else {
+                // v2.0: "identical character for character after the
+                // hexadecimal digits of every percent-encoded octet have been
+                // converted to uppercase".
+                uppercase_percent_encoding(id) == exact_did
+            }
         });
         if !did_matches_any {
             return Err(DIDWebVHError::ValidationError(format!(
@@ -720,6 +757,11 @@ impl DIDWebVHState {
                     "Query matched no log entry: {e}"
                 ))),
             }
+        } else if let Some(withheld) = &self.withheld {
+            // The heartbeat was missed: there is no current DID document, and
+            // the metadata says the DID is deactivated.
+            let metadata = self.generate_meta_data(&withheld.entry);
+            Ok((&withheld.entry.log_entry, metadata))
         } else if let Some(last) = self.log_entries.last() {
             let metadata = self.generate_meta_data(last);
             Ok((&last.log_entry, metadata))
@@ -1198,8 +1240,8 @@ mod tests {
     #[tokio::test]
     async fn resolve_rejects_large_response_body() {
         let server = MockServer::start().await;
-        // Create a body larger than DEFAULT_MAX_RESPONSE_BYTES (200 KB)
-        let large_body = "x".repeat(210 * 1024);
+        let too_large = usize::try_from(super::DEFAULT_MAX_LOG_BYTES).unwrap() + 1;
+        let large_body = "x".repeat(too_large);
         Mock::given(any())
             .respond_with(ResponseTemplate::new(200).set_body_string(&large_body))
             .mount(&server)
@@ -1211,13 +1253,13 @@ mod tests {
 
         match result {
             Err(DIDWebVHError::ResponseTooLarge { max_bytes, .. }) => {
-                assert_eq!(max_bytes, super::DEFAULT_MAX_RESPONSE_BYTES);
+                assert_eq!(max_bytes, super::DEFAULT_MAX_LOG_BYTES);
             }
             other => panic!("Expected ResponseTooLarge, got: {other:?}"),
         }
     }
 
-    /// Tests that a custom max_response_bytes limit is enforced.
+    /// Tests that a custom max_log_bytes limit is enforced.
     #[tokio::test]
     async fn resolve_custom_size_limit() {
         let (_server, did) = setup_mock_resolve().await;
@@ -1228,7 +1270,7 @@ mod tests {
             .resolve(
                 &did,
                 ResolveOptions {
-                    max_response_bytes: 10, // 10 bytes — too small for any DID log
+                    max_log_bytes: 10, // 10 bytes — too small for any DID log
                     ..dev_options()
                 },
             )
@@ -1240,6 +1282,37 @@ mod tests {
             }
             other => panic!("Expected ResponseTooLarge, got: {other:?}"),
         }
+    }
+
+    /// `did-witness.json` has its own, lower limit.
+    #[tokio::test]
+    async fn witness_file_has_its_own_size_limit() {
+        let (server, did) = setup_mock_resolve().await;
+        let too_large = usize::try_from(super::DEFAULT_MAX_WITNESS_BYTES).unwrap() + 1;
+        Mock::given(path("/.well-known/did-witness.json"))
+            .respond_with(ResponseTemplate::new(200).set_body_string("x".repeat(too_large)))
+            .mount(&server)
+            .await;
+
+        let url = crate::url::WebVHURL::parse_did_url(&did).unwrap();
+        let options = dev_options();
+        let fetch = super::FetchOptions {
+            max_log_bytes: options.max_log_bytes,
+            max_witness_bytes: options.max_witness_bytes,
+            host_policy: options.host_policy,
+            request_timeout: None,
+        };
+        let result =
+            super::DIDWebVH::get_file(url, super::WITNESS_FILE, reqwest::Client::new(), fetch)
+                .await;
+        assert!(
+            matches!(
+                result,
+                Err(DIDWebVHError::ResponseTooLarge { max_bytes, .. })
+                    if max_bytes == super::DEFAULT_MAX_WITNESS_BYTES
+            ),
+            "{result:?}"
+        );
     }
 
     /// Tests that normal-sized responses pass the default size limit.

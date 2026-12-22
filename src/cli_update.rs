@@ -34,10 +34,10 @@
  */
 
 use crate::{
-    DIDWebVHError, DIDWebVHState, Multibase, Secret, Signer, ValidationReport,
+    DIDWebVHError, DIDWebVHState, Multibase, Secret, Signer, ValidationReport, Version,
     cli_common::{
         generate_signing_key, map_io, map_key_err, prompt_confirm, prompt_edit_document,
-        prompt_keys, prompt_next_key_hashes, prompt_witnesses, public_multikey,
+        prompt_heartbeat, prompt_keys, prompt_next_key_hashes, prompt_witnesses, public_multikey,
     },
     create::sign_witness_proofs,
     log_entry::LogEntry,
@@ -73,12 +73,11 @@ pub enum UpdateOperation {
     Migrate,
     /// Permanently deactivate (revoke) the DID.
     Revoke,
-    /// Upgrade a did:webvh v1.0 DID to v1.1 (draft; feature
-    /// `experimental-v1_1`). The SCID is kept; `updateKeys` is dropped and
-    /// the next keys committed in the upgrading entry authorize later
-    /// updates.
-    #[cfg(feature = "experimental-v1_1")]
-    UpgradeToV1_1,
+    /// Upgrade the DID to a later did:webvh version: v1.1 (draft; feature
+    /// `experimental-v1_1`) or v2.0 (draft; feature `experimental-v2_0`). The
+    /// SCID is kept. Coming from v1.0, `updateKeys` is dropped and the next
+    /// keys committed in the upgrading entry authorize later updates.
+    Upgrade(Version),
 }
 
 /// Secrets needed for DID update operations.
@@ -123,7 +122,7 @@ impl UpdateSecrets {
     /// Add an authorization key secret.
     ///
     /// The key is indexed under both its base58btc multikey (did:webvh v1.0)
-    /// and its canonical multikey (v1.1: base64url for ML-DSA). For Ed25519
+    /// and its canonical multikey (later versions: base64url for ML-DSA). For Ed25519
     /// the two are the same.
     pub fn add_key(&mut self, secret: &Secret) -> Result<(), DIDWebVHError> {
         let hash = secret.get_public_keymultibase_hash().map_err(map_key_err)?;
@@ -134,7 +133,7 @@ impl UpdateSecrets {
         let canonical_hash = secret.get_public_multikey_hash().map_err(map_key_err)?;
         let canonical = secret.get_public_multikey().map_err(map_key_err)?;
         if canonical_hash != hash {
-            // The v1.1 signer: its id names the canonical multikey.
+            // The signer from v1.1 on: its id names the canonical multikey.
             let mut v1_1_secret = secret.clone();
             v1_1_secret.id = crate::did_key::did_key_verification_method(&canonical);
             self.keys_hash.insert(canonical_hash.clone(), v1_1_secret);
@@ -433,14 +432,7 @@ pub async fn interactive_update_did(
     // ── Step 3: Select operation ──
     let operation = match config.operation {
         Some(op) => op,
-        None => prompt_operation(
-            crate::Version::V1_1.is_supported()
-                && !last_entry
-                    .validated_parameters
-                    .method
-                    .unwrap_or_default()
-                    .is_v1_1_or_later(),
-        )?,
+        None => prompt_operation(last_entry.validated_parameters.method.unwrap_or_default())?,
     };
 
     // ── Step 4: Execute operation ──
@@ -454,9 +446,8 @@ pub async fn interactive_update_did(
         UpdateOperation::Revoke => {
             do_revoke(&mut webvh_state, &secrets).await?;
         }
-        #[cfg(feature = "experimental-v1_1")]
-        UpdateOperation::UpgradeToV1_1 => {
-            do_upgrade_v1_1(&mut webvh_state, &mut secrets).await?;
+        UpdateOperation::Upgrade(version) => {
+            do_upgrade(&mut webvh_state, &mut secrets, version).await?;
         }
     }
 
@@ -534,9 +525,9 @@ async fn do_modify(
         }
     };
 
-    if is_v1_1(previous) {
-        let new_params = prompt_update_parameters_v1_1(previous, secrets)?;
-        let signers = select_v1_1_signers(&previous.validated_parameters, secrets)?;
+    if commits_to_keys(previous) {
+        let new_params = prompt_update_parameters_committed(previous, secrets)?;
+        let signers = select_committed_signers(&previous.validated_parameters, secrets)?;
         let signer_refs: Vec<&dyn Signer> = signers.iter().map(|k| k as &dyn Signer).collect();
         let log_entry = webvh_state
             .create_log_entry_with_signers(None, &new_state, &new_params, &signer_refs)
@@ -702,8 +693,8 @@ async fn do_migrate(
     }
 
     // Create new LogEntry
-    if is_v1_1(last_entry) {
-        let signers = select_v1_1_signers(&last_entry.validated_parameters, secrets)?;
+    if commits_to_keys(last_entry) {
+        let signers = select_committed_signers(&last_entry.validated_parameters, secrets)?;
         let signer_refs: Vec<&dyn Signer> = signers.iter().map(|k| k as &dyn Signer).collect();
         webvh_state
             .create_log_entry_with_signers(None, &new_did_doc, &Parameters::default(), &signer_refs)
@@ -782,9 +773,9 @@ async fn do_revoke(
         ));
     }
 
-    // did:webvh v1.1: a single entry, `nextKeyHashes: []`.
-    if is_v1_1(last_entry) {
-        let signers = select_v1_1_signers(&last_entry.validated_parameters, secrets)?;
+    // From did:webvh v1.1: a single entry, `nextKeyHashes: []`.
+    if commits_to_keys(last_entry) {
+        let signers = select_committed_signers(&last_entry.validated_parameters, secrets)?;
         let signer_refs: Vec<&dyn Signer> = signers.iter().map(|k| k as &dyn Signer).collect();
         webvh_state.deactivate_with_signers(&signer_refs).await?;
         println!(
@@ -1227,9 +1218,15 @@ fn prompt_modify_witness_params(
         let new_witnesses =
             prompt_modify_witness_nodes(witness_nodes, new_threshold, secrets, v1_1)?;
 
-        new_params.witness = Some(Arc::new(Witnesses::Value {
+        let new_witnesses = Witnesses::Value {
             threshold: new_threshold,
             witnesses: new_witnesses,
+        };
+        new_params.witness = Some(Arc::new(if v1_1 {
+            // Witnesses kept from v1.0 have did:key ids.
+            new_witnesses.to_hashed()
+        } else {
+            new_witnesses
         }));
         return Ok(());
     }
@@ -1578,10 +1575,11 @@ fn load_secrets_from_file(path: &str) -> Result<UpdateSecrets, DIDWebVHError> {
     Ok(secrets)
 }
 
-// ─────────────────────── did:webvh v1.1 ───────────────────────
+// ─────────────────────── did:webvh v1.1 and v2.0 ───────────────────────
 
-/// Is the DID (as of `entry`) a did:webvh v1.1 DID?
-fn is_v1_1(entry: &LogEntryState) -> bool {
+/// Are updates to the DID (as of `entry`) authorized by `nextKeyHashes` alone,
+/// as from did:webvh v1.1?
+fn commits_to_keys(entry: &LogEntryState) -> bool {
     entry
         .validated_parameters
         .method
@@ -1589,9 +1587,9 @@ fn is_v1_1(entry: &LogEntryState) -> bool {
         .is_v1_1_or_later()
 }
 
-/// The keys to sign a v1.1 entry: the user picks from the secrets whose
+/// The keys to sign an entry from v1.1 on: the user picks from the secrets whose
 /// hash is in the active `nextKeyHashes`.
-fn select_v1_1_signers(
+fn select_committed_signers(
     params: &Parameters,
     secrets: &UpdateSecrets,
 ) -> Result<Vec<Secret>, DIDWebVHError> {
@@ -1636,9 +1634,9 @@ fn select_v1_1_signers(
     Ok(selected.into_iter().map(|i| available[i].clone()).collect())
 }
 
-/// Parameter changes for a v1.1 entry: optionally commit to new next keys,
+/// Parameter changes for an entry from v1.1 on: optionally commit to new next keys,
 /// then portability, witnesses, watchers and TTL as in v1.0.
-fn prompt_update_parameters_v1_1(
+fn prompt_update_parameters_committed(
     old_entry: &LogEntryState,
     secrets: &mut UpdateSecrets,
 ) -> Result<Parameters, DIDWebVHError> {
@@ -1648,7 +1646,7 @@ fn prompt_update_parameters_v1_1(
     println!(
         "{}",
         style(
-            "did:webvh v1.1: the keys committed in nextKeyHashes authorize updates. \
+            "The keys committed in nextKeyHashes authorize updates. \
              The keys that sign this entry stay authorized only while the current \
              list is kept."
         )
@@ -1670,38 +1668,59 @@ fn prompt_update_parameters_v1_1(
     prompt_modify_witness_params(old.witness.clone(), &mut new_params, secrets, true)?;
     prompt_modify_watcher_params(old.watchers.clone(), &mut new_params)?;
     prompt_modify_ttl(&old.ttl, &mut new_params)?;
+    if old.heartbeat.is_none() && old.method.unwrap_or_default().is_v2_0_or_later() {
+        new_params.heartbeat = prompt_heartbeat()?.map(Arc::new);
+    }
     Ok(new_params)
 }
 
-/// Upgrade a v1.0 DID to v1.1: signed under the v1.0 rules, committing to
-/// v1.1 next keys.
-#[cfg(feature = "experimental-v1_1")]
-async fn do_upgrade_v1_1(
+/// Upgrade the DID to `version`: signed under the rules of its current
+/// version, committing to new next keys.
+async fn do_upgrade(
     webvh_state: &mut DIDWebVHState,
     secrets: &mut UpdateSecrets,
+    version: Version,
 ) -> Result<(), DIDWebVHError> {
     let last_entry = webvh_state
         .log_entries()
         .last()
         .ok_or_else(|| DIDWebVHError::LogEntryError("No log entries found".to_string()))?;
+    let from_v1_0 = !commits_to_keys(last_entry);
     let params = &last_entry.validated_parameters;
+    let current = params.method.unwrap_or_default();
+    version.ensure_supported()?;
+    if version.as_f32() <= current.as_f32() {
+        return Err(DIDWebVHError::ParametersError(format!(
+            "this DID is already at {current}: it cannot be upgraded to {version}"
+        )));
+    }
 
+    let mut notes = format!(
+        "The SCID stays the same. Resolvers that do not support {version} will stop \
+         resolving this DID."
+    );
+    if from_v1_0 {
+        notes.push_str(
+            " updateKeys is dropped: from now on, only keys committed in nextKeyHashes \
+             can sign.",
+        );
+    }
+    if version.is_v2_0_or_later() {
+        notes.push_str(" The implicit #files and #whois services are no longer added.");
+    }
     println!(
         "\n{}\n\t{}",
-        style("Upgrading to did:webvh:1.1 (DRAFT specification)").color256(214),
-        style(
-            "The SCID stays the same. updateKeys is dropped: from now on, only keys \
-             committed in nextKeyHashes can sign. Resolvers that do not support \
-             did:webvh:1.1 will stop resolving this DID."
-        )
-        .color256(69)
+        style(format!("Upgrading to {version} (DRAFT specification)")).color256(214),
+        style(notes).color256(69)
     );
-    if !prompt_confirm("Upgrade this DID to did:webvh:1.1?", false)? {
+    if !prompt_confirm(&format!("Upgrade this DID to {version}?"), false)? {
         return Err(DIDWebVHError::DIDError("Upgrade cancelled".to_string()));
     }
 
-    // Signers, under the v1.0 rules.
-    let signers: Vec<Secret> = if params.pre_rotation_active {
+    // Signers, under the rules of the current version.
+    let signers: Vec<Secret> = if !from_v1_0 {
+        select_committed_signers(params, secrets)?
+    } else if params.pre_rotation_active {
         select_update_keys_from_next_hashes(&params.next_key_hashes, secrets)?
     } else {
         let key = params.active_update_keys.first().ok_or_else(|| {
@@ -1717,39 +1736,53 @@ async fn do_upgrade_v1_1(
         ]
     };
 
-    // v1.1 next keys: required without v1.0 pre-rotation.
-    let hashes = prompt_create_next_key_hashes_for_update(secrets, true)?;
+    // Required when coming from v1.0 without pre-rotation.
+    let hashes = if from_v1_0
+        || prompt_confirm(
+            "Commit to new next keys (replacing the current list)?",
+            true,
+        )? {
+        Some(prompt_create_next_key_hashes_for_update(secrets, true)?)
+    } else {
+        None
+    };
     let signer_refs: Vec<&dyn Signer> = signers.iter().map(|k| k as &dyn Signer).collect();
     webvh_state
-        .upgrade_to_v1_1(Some(hashes), &signer_refs)
+        .upgrade_to(version, hashes, &signer_refs)
         .await?;
-    println!("{}", style("Upgraded to did:webvh:1.1").color256(34));
+    println!("{}", style(format!("Upgraded to {version}")).color256(34));
     Ok(())
 }
 
-fn prompt_operation(can_upgrade: bool) -> Result<UpdateOperation, DIDWebVHError> {
+fn prompt_operation(current: Version) -> Result<UpdateOperation, DIDWebVHError> {
     let mut menu = vec![
-        "Modify  - Update the DID document and/or parameters",
-        "Migrate - Move this DID to a new domain (requires portability)",
-        "Deactivate - Permanently deactivate this DID (irreversible)",
+        (
+            UpdateOperation::Modify,
+            "Modify  - Update the DID document and/or parameters".to_string(),
+        ),
+        (
+            UpdateOperation::Migrate,
+            "Migrate - Move this DID to a new domain (requires portability)".to_string(),
+        ),
+        (
+            UpdateOperation::Revoke,
+            "Deactivate - Permanently deactivate this DID (irreversible)".to_string(),
+        ),
     ];
-    if can_upgrade {
-        menu.push("Upgrade - Move this DID to did:webvh:1.1 (DRAFT, experimental)");
+    for version in [Version::V1_1, Version::V2_0] {
+        if version.as_f32() > current.as_f32() && version.is_supported() {
+            menu.push((
+                UpdateOperation::Upgrade(version),
+                format!("Upgrade - Move this DID to {version} (DRAFT, experimental)"),
+            ));
+        }
     }
 
     let selection = Select::with_theme(&ColorfulTheme::default())
         .with_prompt("What would you like to do?")
-        .items(&menu)
+        .items(menu.iter().map(|(_, label)| label))
         .default(0)
         .interact()
         .map_err(map_io)?;
-
-    match selection {
-        0 => Ok(UpdateOperation::Modify),
-        1 => Ok(UpdateOperation::Migrate),
-        2 => Ok(UpdateOperation::Revoke),
-        #[cfg(feature = "experimental-v1_1")]
-        3 if can_upgrade => Ok(UpdateOperation::UpgradeToV1_1),
-        _ => Err(DIDWebVHError::DIDError("Invalid selection".to_string())),
-    }
+    Ok(menu.swap_remove(selection).0)
 }

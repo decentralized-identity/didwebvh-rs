@@ -38,7 +38,7 @@
 use crate::{
     DIDWebVHError, Multibase, Secret, Version,
     cli_common::{
-        map_io, map_key_err, prompt_confirm, prompt_create_key, prompt_keys,
+        map_io, map_key_err, prompt_confirm, prompt_create_key, prompt_heartbeat, prompt_keys,
         prompt_next_key_hashes, prompt_watchers, prompt_witnesses, public_multikey,
         public_multikey_hash,
     },
@@ -196,8 +196,8 @@ pub struct InteractiveCreateConfig {
     /// Pre-set address (URL or DID format). `None` = prompt.
     pub(crate) address: Option<String>,
     /// did:webvh version to create. `None` = `did:webvh:1.0`, or — when the
-    /// authorization keys are prompted for and `experimental-v1_1` is on —
-    /// ask.
+    /// authorization keys are prompted for and `experimental-v1_1` or
+    /// `experimental-v2_0` is on — ask.
     pub(crate) method: Option<Version>,
     /// Pre-set authorization keys. Empty = prompt + generate.
     pub(crate) authorization_keys: Vec<Secret>,
@@ -222,6 +222,8 @@ pub struct InteractiveCreateConfig {
     pub(crate) watchers: Option<Vec<String>>,
     /// `None` = prompt, `Some(None)` = no TTL, `Some(Some(n))` = use this.
     pub(crate) ttl: Option<Option<u32>>,
+    /// Heartbeat (did:webvh v2.0). `None` = prompt, `Some(None)` = no heartbeat.
+    pub(crate) heartbeat: Option<Option<String>>,
     /// `None` = prompt, `Some(bool)` = use this.
     pub(crate) also_known_as_web: Option<bool>,
     /// `None` = prompt, `Some(bool)` = use this.
@@ -255,6 +257,7 @@ pub struct InteractiveCreateConfigBuilder {
     witness_secrets: HashMap<String, Secret>,
     watchers: Option<Vec<String>>,
     ttl: Option<Option<u32>>,
+    heartbeat: Option<Option<String>>,
     also_known_as_web: Option<bool>,
     also_known_as_scid: Option<bool>,
 }
@@ -262,8 +265,8 @@ pub struct InteractiveCreateConfigBuilder {
 impl InteractiveCreateConfigBuilder {
     /// Create a DID of this did:webvh version. Skips the version prompt.
     ///
-    /// [`Version::V1_1`] (feature `experimental-v1_1`) has no `updateKeys`:
-    /// the authorization keys all sign the first entry and are bound into
+    /// [`Version::V1_1`] (feature `experimental-v1_1`) and [`Version::V2_0`]
+    /// (feature `experimental-v2_0`) have no `updateKeys`: the authorization keys all sign the first entry and are bound into
     /// the SCID, and the next keys (required) authorize later updates.
     pub fn method(mut self, method: Version) -> Self {
         self.method = Some(method);
@@ -409,6 +412,20 @@ impl InteractiveCreateConfigBuilder {
         self
     }
 
+    /// Set a heartbeat (did:webvh v2.0): an ISO 8601 duration such as `P30D`,
+    /// within which every entry must be followed by the next one, or the DID
+    /// is deactivated. It can never be changed. Skips the heartbeat prompt.
+    pub fn heartbeat(mut self, heartbeat: impl Into<String>) -> Self {
+        self.heartbeat = Some(Some(heartbeat.into()));
+        self
+    }
+
+    /// Explicitly set no heartbeat (skip prompt).
+    pub fn no_heartbeat(mut self) -> Self {
+        self.heartbeat = Some(None);
+        self
+    }
+
     /// Set whether to add `did:web` to alsoKnownAs. Skips prompt.
     pub fn also_known_as_web(mut self, enabled: bool) -> Self {
         self.also_known_as_web = Some(enabled);
@@ -437,6 +454,7 @@ impl InteractiveCreateConfigBuilder {
             witness_secrets: self.witness_secrets,
             watchers: self.watchers,
             ttl: self.ttl,
+            heartbeat: self.heartbeat,
             also_known_as_web: self.also_known_as_web,
             also_known_as_scid: self.also_known_as_scid,
         }
@@ -639,7 +657,7 @@ pub async fn interactive_create_did(
         ..Default::default()
     };
 
-    // v1.0: the authorization keys are the updateKeys. v1.1 has none: the
+    // v1.0: the authorization keys are the updateKeys. Later versions have none: the
     // keys sign the first entry and are bound into the SCID.
     if !v1_1 {
         let update_keys: Vec<Multibase> = auth_keys
@@ -670,11 +688,10 @@ pub async fn interactive_create_did(
         None => prompt_next_key_hashes(v1_1)?,
     };
     if v1_1 && next_key_hashes.is_empty() {
-        return Err(DIDWebVHError::ParametersError(
-            "a did:webvh:1.1 DID needs at least one next key: without one it could \
-             never be updated"
-                .to_string(),
-        ));
+        return Err(DIDWebVHError::ParametersError(format!(
+            "a {method} DID needs at least one next key: without one it could \
+                 never be updated"
+        )));
     }
     if !next_key_hashes.is_empty() {
         parameters.next_key_hashes = Some(Arc::new(next_key_hashes));
@@ -682,6 +699,7 @@ pub async fn interactive_create_did(
 
     // Witnesses
     let (witnesses_config, witness_secrets) = match config.witnesses {
+        Some(w) if v1_1 => (w.to_hashed(), config.witness_secrets),
         Some(w) => (w, config.witness_secrets),
         None => prompt_witnesses(v1_1)?,
     };
@@ -706,6 +724,14 @@ pub async fn interactive_create_did(
     if let Some(t) = ttl {
         parameters.ttl = Some(t);
     }
+
+    // Heartbeat
+    let heartbeat = match config.heartbeat {
+        Some(h) => h,
+        None if method.is_v2_0_or_later() => prompt_heartbeat()?,
+        None => None,
+    };
+    parameters.heartbeat = heartbeat.map(Arc::new);
 
     // ── Step 5: Alias exports ──
     let also_known_as_web = match config.also_known_as_web {
@@ -957,7 +983,7 @@ fn prompt_authorization_keys(webvh_did: &str, v1_1: bool) -> Result<Vec<Secret>,
     println!(
         "\t{}",
         style(if v1_1 {
-            "did:webvh v1.1: every key here signs the first log entry and is bound \
+            "Every key here signs the first log entry and is bound \
              into the DID's SCID. Later updates are signed by the next keys you \
              commit to below."
         } else {
@@ -980,26 +1006,33 @@ fn prompt_authorization_keys(webvh_did: &str, v1_1: bool) -> Result<Vec<Secret>,
     prompt_keys(v1_1)
 }
 
-/// Which did:webvh version to create. Only asked when `experimental-v1_1`
-/// is on; otherwise did:webvh:1.0.
+/// Which did:webvh version to create. Only asked when this build supports a
+/// draft version; otherwise did:webvh:1.0.
 fn prompt_method() -> Result<Version, DIDWebVHError> {
-    if !Version::V1_1.is_supported() {
+    let options: Vec<(Version, &str)> = [
+        (Version::V1_0, "did:webvh:1.0 (current specification)"),
+        (
+            Version::V1_1,
+            "did:webvh:1.1 (DRAFT: post-quantum keys, SCID-bound creators; experimental)",
+        ),
+        (
+            Version::V2_0,
+            "did:webvh:2.0 (DRAFT: 1.1 plus heartbeat and no implicit services; experimental)",
+        ),
+    ]
+    .into_iter()
+    .filter(|(version, _)| version.is_supported())
+    .collect();
+    if options.len() == 1 {
         return Ok(Version::V1_0);
     }
     let selection = Select::with_theme(&ColorfulTheme::default())
         .with_prompt("did:webvh version")
-        .items([
-            "did:webvh:1.0 (current specification)",
-            "did:webvh:1.1 (DRAFT: post-quantum keys, SCID-bound creators; experimental)",
-        ])
+        .items(options.iter().map(|(_, label)| *label))
         .default(0)
         .interact()
         .map_err(map_io)?;
-    Ok(if selection == 1 {
-        Version::V1_1
-    } else {
-        Version::V1_0
-    })
+    Ok(options[selection].0)
 }
 
 fn prompt_controller() -> Result<Option<String>, DIDWebVHError> {

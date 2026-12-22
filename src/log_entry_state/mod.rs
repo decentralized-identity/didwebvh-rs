@@ -31,7 +31,7 @@ pub enum LogEntryValidationStatus {
 }
 
 /// Manages state relating to a LogEntry during validation
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize)]
 pub struct LogEntryState {
     /// webvh LogEntry record
     pub log_entry: LogEntry,
@@ -46,6 +46,31 @@ pub struct LogEntryState {
     pub validation_status: LogEntryValidationStatus,
 }
 
+/// The saved form of a [`LogEntryState`]. The entry stays raw JSON until the
+/// version it was processed under is known: an entry that inherits its
+/// `method` does not say.
+#[derive(Deserialize)]
+struct SavedLogEntryState {
+    log_entry: Value,
+    version_number: u32,
+    validated_parameters: Parameters,
+    validation_status: LogEntryValidationStatus,
+}
+
+impl<'de> Deserialize<'de> for LogEntryState {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let saved = SavedLogEntryState::deserialize(deserializer)?;
+        let version = saved.validated_parameters.method;
+        Ok(LogEntryState {
+            log_entry: LogEntry::from_value(saved.log_entry, version)
+                .map_err(serde::de::Error::custom)?,
+            version_number: saved.version_number,
+            validated_parameters: saved.validated_parameters,
+            validation_status: saved.validation_status,
+        })
+    }
+}
+
 impl LogEntryState {
     /// Validates a LogEntry
     /// NOTE: Does NOT validate witness proofs!
@@ -58,6 +83,9 @@ impl LogEntryState {
             return Ok(());
         }
 
+        if let Some(previous) = previous_log_entry {
+            self.log_entry.inherit_state(&previous.log_entry);
+        }
         let parameters = self.log_entry.verify_log_entry(
             previous_log_entry.map(|e| &e.log_entry),
             previous_log_entry.map(|e| &e.validated_parameters),
@@ -67,6 +95,13 @@ impl LogEntryState {
         self.validation_status = LogEntryValidationStatus::LogEntryOnly;
 
         Ok(())
+    }
+
+    /// When the DID's heartbeat needs an entry after this one by, if it has
+    /// a heartbeat. Only for a validated entry.
+    pub(crate) fn heartbeat_deadline(&self) -> Option<std::time::SystemTime> {
+        self.validated_parameters
+            .heartbeat_deadline(self.get_version_time())
     }
 
     /// Returns the active witnesses for this LogEntry

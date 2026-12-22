@@ -1,6 +1,7 @@
 //! Signing-key rules for did:webvh log entries.
 //!
-//! did:webvh v1.1 (draft, decentralized-identity/didwebvh PR #325) identifies
+//! did:webvh v1.1 and v2.0 (drafts, decentralized-identity/didwebvh PRs #325,
+//! #316 and #319) identify
 //! every signing key by its *canonical* [multikey]: base58btc (`z6Mk…`) for
 //! Ed25519 and base64url (`ukC…` / `ukS…`) for ML-DSA-44 / ML-DSA-65, as the
 //! W3C Quantum-Resistant Cryptosuites draft requires. "Each key has exactly
@@ -9,7 +10,7 @@
 //! `verificationMethod`. This module holds those shared pieces:
 //!
 //! - [`ProofKey`]: the signing key a proof names, checked to be a
-//!   `did:key:<mk>#<mk>` whose body and fragment agree;
+//!   did:key verification method in the one form its key type takes;
 //! - [`canonical_multikey`] / [`key_hash`]: the canonical string and its
 //!   `nextKeyHashes` hash;
 //! - [`is_post_quantum_suite`]: what counts for the post-quantum ratchet;
@@ -37,7 +38,8 @@ pub(crate) struct ProofKey {
 }
 
 impl ProofKey {
-    /// Parses `did:key:<mk>#<mk>`, refusing a body and fragment that differ.
+    /// Parses `did:key:<mk>#<mk>`, or `did:key:<mk>#vm` for ML-DSA, refusing
+    /// any other fragment.
     ///
     /// Signature verification uses the key decoded from the DID *body*, so a
     /// fragment that names a different key than the body must never be
@@ -67,7 +69,7 @@ impl ProofKey {
         let canonical = canonical_multikey(&self.multikey)?;
         if canonical != self.multikey {
             return Err(DIDWebVHError::ValidationError(format!(
-                "signing key multikey {}… is not in the encoding did:webvh v1.1 requires for a \
+                "signing key multikey {}… is not in the encoding did:webvh requires for a \
                  {:?} key (expected {}…): ML-DSA keys are base64url ('u'), Ed25519 keys \
                  base58btc ('z')",
                 prefix(&self.multikey),
@@ -96,7 +98,7 @@ pub(crate) fn require_canonical_proof_value(
     let found = proof.proof_value.as_deref().and_then(|v| v.chars().next());
     if found != Some(expected) {
         return Err(DIDWebVHError::ValidationError(format!(
-            "{} proofValue must be multibase '{expected}' encoded in did:webvh v1.1, found {}",
+            "{} proofValue must be multibase '{expected}' encoded, found {}",
             proof.cryptosuite,
             found.map_or_else(|| "none".to_string(), |c| format!("'{c}'")),
         )));
@@ -104,25 +106,13 @@ pub(crate) fn require_canonical_proof_value(
     Ok(())
 }
 
-/// The fixed fragment of a did:key verification method for key types whose
-/// multikey is base64url (`u…`): ML-DSA, under
-/// [did-key-spec#78](https://github.com/w3c-ccg/did-key-spec/pull/78).
+/// The `<mk>` of a did:key verification method in the one form its key type
+/// takes: `did:key:<mk>#vm` for a base64url (`u…`, ML-DSA) multikey, otherwise
+/// `did:key:<mk>#<mk>` (did:key, w3c-ccg/did-key-spec#78; didwebvh "Proof
+/// Verification Methods"). Any other form is refused.
 ///
-/// TO VERIFY BEFORE MERGING v1.1: this crate writes `#vm` ahead of both
-/// specs. did-key-spec#78 is not merged, and the did:webvh v1.1 draft
-/// (didwebvh#325) writes the long `#<mk>` form. Before v1.1 support leaves
-/// draft, confirm `#vm` is what both specs settle on; if not, change what
-/// [`did_key_verification_method`] writes. Both forms are read either way.
-pub(crate) const DID_KEY_VM_FRAGMENT: &str = "vm";
-
-/// The `<mk>` of a did:key verification method: `did:key:<mk>#<mk>`, or
-/// `did:key:<mk>#vm` when `<mk>` is base64url (`u…`).
-///
-/// The did:webvh v1.1 draft writes `#<mk>`; did-key-spec#78 (approved, not
-/// yet merged) gives the base64url key types the fixed fragment `vm`, so
-/// that a post-quantum key is not repeated in the DID URL. Both are
-/// accepted. Either way the key is the DID *body* — the bytes the signature
-/// is verified against — so the fragment can never name a different key.
+/// The key is the DID *body*, the bytes the signature is verified against,
+/// so the fragment can never name a different key.
 pub(crate) fn did_key_multikey(vm: &str) -> Result<&str, DIDWebVHError> {
     let invalid = || {
         DIDWebVHError::ValidationError(format!(
@@ -133,35 +123,65 @@ pub(crate) fn did_key_multikey(vm: &str) -> Result<&str, DIDWebVHError> {
     };
     let (did, fragment) = vm.split_once('#').ok_or_else(invalid)?;
     let body = did.strip_prefix("did:key:").ok_or_else(invalid)?;
-    let fixed_fragment = fragment == DID_KEY_VM_FRAGMENT && body.starts_with('u');
-    if body.is_empty() || !(body == fragment || fixed_fragment) {
+    let expected = if body.starts_with('u') { "vm" } else { body };
+    if body.is_empty() || fragment != expected {
         return Err(invalid());
     }
     Ok(body)
 }
 
-/// The did:key verification method this crate writes for `multikey`:
-/// `did:key:<mk>#vm` for a base64url (ML-DSA) multikey, else
-/// `did:key:<mk>#<mk>`.
+/// The did:key verification method this crate writes for `multikey`. The
+/// inverse of [`did_key_multikey`].
 pub(crate) fn did_key_verification_method(multikey: &str) -> String {
-    if multikey.starts_with('u') {
-        format!("did:key:{multikey}#{DID_KEY_VM_FRAGMENT}")
+    let fragment = if multikey.starts_with('u') {
+        "vm"
     } else {
-        format!("did:key:{multikey}#{multikey}")
+        multikey
+    };
+    format!("did:key:{multikey}#{fragment}")
+}
+
+/// The key witness proofs are indexed by: the hash of the signing key's
+/// canonical multikey, so that every way of naming one witness (`#vm`, the
+/// older `#<mk>`, a hash `id`) finds the same proofs. A verification method
+/// that names no did:key is returned unchanged, and so matches no witness.
+pub(crate) fn witness_index_key(vm: &str) -> String {
+    match vm.strip_prefix("did:key:").and_then(|v| v.split_once('#')) {
+        Some((body, fragment)) if !body.is_empty() && (fragment == body || fragment == "vm") => {
+            key_hash(&canonical_or_raw(body))
+        }
+        _ => vm.to_string(),
     }
 }
 
-/// The key witness proofs are indexed by: a verification method in its
-/// `did:key:<mk>#<mk>` form, so that `#vm` and `#<mk>` proofs by the same
-/// witness are one witness ([`crate::witness::Witness::as_did_key`]).
-/// Anything else is returned unchanged (and so matches no witness).
-pub(crate) fn witness_index_key(vm: &str) -> std::borrow::Cow<'_, str> {
-    match did_key_multikey(vm) {
-        Ok(body) if !vm.ends_with(&format!("#{body}")) => {
-            std::borrow::Cow::Owned(format!("did:key:{body}#{body}"))
-        }
-        _ => std::borrow::Cow::Borrowed(vm),
-    }
+/// How a proof that has a `verificationHash` and no `verificationMethod` is
+/// held in memory: `verificationHash:<hash>` in `verification_method`. It is
+/// not a DID URL, so code that does not know it refuses the proof rather than
+/// verifying it against a wrong key. `log_entry::stored_proof` converts to and
+/// from the JSON form.
+const VERIFICATION_HASH_PREFIX: &str = "verificationHash:";
+
+/// The `verificationHash` of a proof that has one.
+pub(crate) fn proof_verification_hash(proof: &DataIntegrityProof) -> Option<&str> {
+    proof
+        .verification_method
+        .strip_prefix(VERIFICATION_HASH_PREFIX)
+}
+
+/// The in-memory `verification_method` for a proof with `verificationHash`
+/// `hash`. See [`VERIFICATION_HASH_PREFIX`].
+pub(crate) fn verification_hash_marker(hash: &str) -> String {
+    [VERIFICATION_HASH_PREFIX, hash].concat()
+}
+
+/// Is `value` a base58btc SHA-256 multihash, the one hash format did:webvh
+/// permits for `nextKeyHashes`, `verificationHash` and witness `id` values?
+pub(crate) fn is_key_hash(value: &str) -> bool {
+    // 34 bytes encode to 46 characters. Decoding is quadratic, so check the
+    // length of this untrusted text first.
+    value.len() == 46
+        && base58::FromBase58::from_base58(value)
+            .is_ok_and(|bytes| bytes.len() == 34 && bytes[..2] == [0x12, 0x20])
 }
 
 /// Re-encodes a multikey in the encoding its key type requires (base64url
@@ -247,6 +267,22 @@ mod tests {
         assert_eq!(key_hash(k), Secret::base58_hash_string(k).unwrap());
     }
 
+    #[test]
+    fn key_hash_format() {
+        assert!(is_key_hash(&key_hash("z6Mk")));
+        for bad in [
+            "",
+            "QmHash",
+            "z6MkgzBDcBFV3sk4ypPE5YXMZHmS213A3HpYY2LmcVKV15jr",
+            // The multibase-prefixed form of a valid hash.
+            &format!("z{}", key_hash("z6Mk")),
+            // A SHA-512 code (0x13) with a 32-byte digest.
+            &[&[0x13, 0x20][..], &[7; 32]].concat().to_base58(),
+        ] {
+            assert!(!is_key_hash(bad), "{bad}");
+        }
+    }
+
     /// Spec PR #325, example 10: whatever the proof order, the string is
     /// built sorted.
     #[test]
@@ -292,21 +328,16 @@ mod tests {
         let z = "z6MkgzBDcBFV3sk4ypPE5YXMZHmS213A3HpYY2LmcVKV15jr";
         let u = "ukCAAAA";
         assert_eq!(did_key_multikey(&format!("did:key:{u}#vm")).unwrap(), u);
-        assert_eq!(did_key_multikey(&format!("did:key:{u}#{u}")).unwrap(), u);
+        assert!(did_key_multikey(&format!("did:key:{u}#{u}")).is_err());
         assert!(did_key_multikey(&format!("did:key:{z}#vm")).is_err());
         assert!(did_key_multikey(&format!("did:key:{u}#key-1")).is_err());
         assert!(did_key_multikey("did:key:#vm").is_err());
 
         assert_eq!(did_key_verification_method(u), format!("did:key:{u}#vm"));
         assert_eq!(did_key_verification_method(z), format!("did:key:{z}#{z}"));
-        assert_eq!(
-            witness_index_key(&format!("did:key:{u}#vm")),
-            format!("did:key:{u}#{u}")
-        );
-        assert_eq!(
-            witness_index_key(&format!("did:key:{z}#{z}")),
-            format!("did:key:{z}#{z}")
-        );
+        let by_vm = witness_index_key(&format!("did:key:{u}#vm"));
+        assert_eq!(by_vm, witness_index_key(&format!("did:key:{u}#{u}")));
+        assert_eq!(witness_index_key(&format!("did:key:{z}#{z}")), key_hash(z));
         assert_eq!(witness_index_key("did:key:x#y"), "did:key:x#y");
     }
 
@@ -334,7 +365,7 @@ mod tests {
         // A base58btc ML-DSA did:key does not even decode (did-key-spec#78).
         let vm = format!("did:key:{legacy}#{legacy}");
         assert!(ProofKey::from_verification_method(&vm).is_err());
-        let vm = format!("did:key:{canonical}#{canonical}");
+        let vm = format!("did:key:{canonical}#vm");
         let key = ProofKey::from_verification_method(&vm).unwrap();
         key.require_canonical().unwrap();
         assert_eq!(key.key_type, KeyType::MlDsa44);

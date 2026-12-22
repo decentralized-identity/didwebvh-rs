@@ -6,8 +6,8 @@
 //! `#[path = "common/suite.rs"] mod suite;`.
 //!
 //! Classical suites are always available. The post-quantum suites did:webvh
-//! 1.1 (draft) permits, `ml-dsa-44` and `ml-dsa-65`, are gated on the
-//! `experimental-v1_1` Cargo feature —
+//! 1.1 and 2.0 (drafts) permit, `ml-dsa-44` and `ml-dsa-65`, are gated on the
+//! `experimental-v1_1` and `experimental-v2_0` Cargo features —
 //! the clap variant literally does not exist without the feature, so
 //! passing `--key-type ml-dsa-44` on a build without the feature fails
 //! at argument parsing with a clear "invalid value" rather than a
@@ -41,14 +41,14 @@ pub enum Suite {
     Secp256k1,
     /// ML-DSA-44 (FIPS 204). Post-quantum signing with `mldsa44-jcs-2024`.
     ///
-    /// did:webvh 1.1 (draft) — experimental.
-    #[cfg(feature = "experimental-v1_1")]
+    /// did:webvh 1.1 or 2.0 (draft) — experimental.
+    #[cfg(any(feature = "experimental-v1_1", feature = "experimental-v2_0"))]
     #[value(name = "ml-dsa-44")]
     MlDsa44,
     /// ML-DSA-65 (FIPS 204). Post-quantum signing with `mldsa65-jcs-2024`.
     ///
-    /// did:webvh 1.1 (draft) — experimental.
-    #[cfg(feature = "experimental-v1_1")]
+    /// did:webvh 1.1 or 2.0 (draft) — experimental.
+    #[cfg(any(feature = "experimental-v1_1", feature = "experimental-v2_0"))]
     #[value(name = "ml-dsa-65")]
     MlDsa65,
 }
@@ -62,27 +62,30 @@ impl Suite {
             Self::P256 => KeyType::P256,
             Self::P384 => KeyType::P384,
             Self::Secp256k1 => KeyType::Secp256k1,
-            #[cfg(feature = "experimental-v1_1")]
+            #[cfg(any(feature = "experimental-v1_1", feature = "experimental-v2_0"))]
             Self::MlDsa44 => KeyType::MlDsa44,
-            #[cfg(feature = "experimental-v1_1")]
+            #[cfg(any(feature = "experimental-v1_1", feature = "experimental-v2_0"))]
             Self::MlDsa65 => KeyType::MlDsa65,
         }
     }
 
     /// The did:webvh version a DID signed with this suite's keys needs:
-    /// did:webvh 1.0 permits Ed25519 only; the post-quantum suites need 1.1.
+    /// did:webvh 1.0 permits Ed25519 only; the post-quantum suites need 1.1
+    /// (or 2.0, in a build without 1.1).
     #[must_use]
     pub fn method(self) -> Version {
         match self {
-            #[cfg(feature = "experimental-v1_1")]
-            Self::MlDsa44 | Self::MlDsa65 => Version::V1_1,
+            #[cfg(any(feature = "experimental-v1_1", feature = "experimental-v2_0"))]
+            Self::MlDsa44 | Self::MlDsa65 if Version::V1_1.is_supported() => Version::V1_1,
+            #[cfg(any(feature = "experimental-v1_1", feature = "experimental-v2_0"))]
+            Self::MlDsa44 | Self::MlDsa65 => Version::V2_0,
             _ => Version::V1_0,
         }
     }
 
     /// Parameters for a DID's first entry, signed by `signer`.
     ///
-    /// did:webvh 1.0 names the signer in `updateKeys`. Version 1.1 has no
+    /// did:webvh 1.0 names the signer in `updateKeys`. Later versions have no
     /// `updateKeys`: the first entry's signer is bound into the SCID, and
     /// `nextKeyHashes` commits to `next`, the key that signs the next entry.
     ///
@@ -111,8 +114,8 @@ impl Suite {
         }
     }
 
-    /// Which key signs the entry after the first: `next` under the 1.1 key
-    /// model, the same `signer` under 1.0.
+    /// Which key signs the entry after the first: `next` under the key model
+    /// of 1.1 and 2.0, the same `signer` under 1.0.
     #[must_use]
     #[allow(dead_code)] // not every example updates its DID
     pub fn second_signer(self, signer: Secret, next: Secret) -> Secret {

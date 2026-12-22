@@ -1,8 +1,8 @@
 //! Which `method` values a log may name.
 //!
 //! - An unknown `method` is refused (it used to fall back to v1.0 silently).
-//! - `did:webvh:1.1` is a draft: only a build with `experimental-v1_1`
-//!   accepts it. This file's other test runs in builds without the feature.
+//! - `did:webvh:1.1` and `did:webvh:2.0` are drafts: only a build with
+//!   `experimental-v1_1` or `experimental-v2_0` accepts them, each its own.
 
 use didwebvh_rs::log_entry::LogEntry;
 use serde_json::json;
@@ -50,4 +50,16 @@ fn v1_1_is_refused_without_the_feature() {
         "the error names the feature: {err}"
     );
     assert!(didwebvh_rs::Version::try_from("did:webvh:1.1").is_err());
+}
+
+#[cfg(not(feature = "experimental-v2_0"))]
+#[test]
+fn v2_0_is_refused_without_the_feature() {
+    let err = LogEntry::deserialize_string(&entry_with_method("did:webvh:2.0"), None)
+        .expect_err("did:webvh:2.0 needs experimental-v2_0");
+    assert!(
+        err.to_string().contains("experimental-v2_0"),
+        "the error names the feature: {err}"
+    );
+    assert!(didwebvh_rs::Version::try_from("did:webvh:2.0").is_err());
 }

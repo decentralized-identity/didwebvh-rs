@@ -372,4 +372,58 @@ mod cli_tests {
             .expect_err("no next keys");
         assert!(err.to_string().contains("next key"), "{err}");
     }
+
+    /// A preconfigured v2.0 create, with a heartbeat and `did:key` witnesses:
+    /// the log names the witnesses by hash, and `witness_secrets` may stay
+    /// keyed by DID.
+    #[cfg(feature = "experimental-v2_0")]
+    #[tokio::test]
+    async fn create_v2_0_did_preconfigured() {
+        use didwebvh_rs::{
+            Version,
+            prelude::{KeyType, generate_did_key_canonical},
+            witness::{Witness, Witnesses},
+        };
+
+        let (_, next) = generate_did_key_canonical(KeyType::MlDsa44).unwrap();
+        let (witness_did, witness) = generate_did_key_canonical(KeyType::Ed25519).unwrap();
+        let witness_hash = witness.get_public_multikey_hash().unwrap();
+        let config = InteractiveCreateConfig::builder()
+            .method(Version::V2_0)
+            .address("https://example.com/v20/")
+            .authorization_key(generate_signing_key())
+            .verification_method(VerificationMethodInput {
+                id: None,
+                secret: generate_signing_key(),
+                relationships: vec![VerificationRelationship::Authentication],
+            })
+            .no_services()
+            .no_controller()
+            .also_known_as(vec![])
+            .portable(false)
+            .next_key(next)
+            .witnesses(Witnesses::Value {
+                threshold: 1,
+                witnesses: vec![Witness::new(&witness_did)],
+            })
+            .witness_secret(witness_did, witness)
+            .no_watchers()
+            .no_ttl()
+            .heartbeat("P30D")
+            .also_known_as_web(false)
+            .also_known_as_scid(false)
+            .build();
+
+        let result = didwebvh_rs::cli_create::interactive_create_did(config)
+            .await
+            .expect("v2.0 create");
+        let entry = serde_json::to_value(result.log_entry()).unwrap();
+        assert_eq!(entry["parameters"]["method"], "did:webvh:2.0");
+        assert_eq!(entry["parameters"]["heartbeat"], "P30D");
+        assert_eq!(
+            entry["parameters"]["witness"]["witnesses"],
+            json!([{"id": witness_hash}])
+        );
+        assert_eq!(result.witness_proofs().get_total_count(), 1);
+    }
 }

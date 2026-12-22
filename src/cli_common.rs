@@ -58,9 +58,9 @@ pub(crate) fn prompt_edit_document(current: &Value) -> Result<Value, DIDWebVHErr
 /// Generates a key that signs log entries or witness proofs, returning
 /// `(did:key, secret)`.
 ///
-/// did:webvh v1.0 (`v1_1 == false`): Ed25519, as before. did:webvh v1.1:
+/// did:webvh v1.0 (`v1_1 == false`): Ed25519. did:webvh v1.1 and later:
 /// the user picks Ed25519, ML-DSA-44 or ML-DSA-65, and the key is encoded as
-/// v1.1 requires (base64url for ML-DSA) — see
+/// they require (base64url for ML-DSA) — see
 /// [`crate::did_key::generate_did_key_canonical`].
 pub(crate) fn generate_signing_key(
     v1_1: bool,
@@ -79,8 +79,8 @@ pub(crate) fn generate_signing_key(
     generated.map_err(|e| DIDWebVHError::DIDError(format!("Key generation failed: {e}")))
 }
 
-/// The key types did:webvh v1.1 allows for signing.
-#[cfg(feature = "experimental-v1_1")]
+/// The key types did:webvh v1.1 and v2.0 allow for signing.
+#[cfg(feature = "experimental-pqc")]
 fn prompt_v1_1_key_type(role: &str) -> Result<KeyType, DIDWebVHError> {
     let options = [
         (KeyType::Ed25519, "Ed25519 (classical, small)"),
@@ -96,14 +96,14 @@ fn prompt_v1_1_key_type(role: &str) -> Result<KeyType, DIDWebVHError> {
     Ok(options[selection].0)
 }
 
-#[cfg(not(feature = "experimental-v1_1"))]
+#[cfg(not(feature = "experimental-pqc"))]
 fn prompt_v1_1_key_type(_role: &str) -> Result<KeyType, DIDWebVHError> {
     Err(DIDWebVHError::DIDError(
-        "did:webvh:1.1 needs the experimental-v1_1 feature".to_string(),
+        "this did:webvh version needs its experimental feature".to_string(),
     ))
 }
 
-/// The multikey a log entry names a key by: base64url for ML-DSA under v1.1,
+/// The multikey a log entry names a key by: base64url for ML-DSA from v1.1,
 /// base58btc otherwise. (They are the same string for Ed25519.)
 pub(crate) fn public_multikey(key: &Secret, v1_1: bool) -> Result<String, DIDWebVHError> {
     if v1_1 {
@@ -174,7 +174,7 @@ pub(crate) fn prompt_keys(v1_1: bool) -> Result<Vec<Secret>, DIDWebVHError> {
             {
                 let mut key = Secret::from_multibase(&private, None).map_err(map_key_err)?;
                 if v1_1 {
-                    // v1.1 names the key by its canonical multikey.
+                    // From v1.1, a proof names the key by its canonical multikey.
                     let mk = public_multikey(&key, true)?;
                     key.id = crate::did_key::did_key_verification_method(&mk);
                 }
@@ -263,7 +263,7 @@ pub(crate) fn prompt_create_key(id: &str) -> Result<(Secret, KeyCapability), DID
             style("-").color256(69),
             style(
                 "Post-quantum signing (FIPS 204), mldsa44-jcs-2024. A \
-                 did:webvh 1.1 (draft) update or witness key may be one."
+                 did:webvh 1.1 or 2.0 (draft) update or witness key may be one."
             )
             .color256(208)
         );
@@ -273,7 +273,7 @@ pub(crate) fn prompt_create_key(id: &str) -> Result<(Secret, KeyCapability), DID
             style("-").color256(69),
             style(
                 "Post-quantum signing (FIPS 204), mldsa65-jcs-2024. A \
-                 did:webvh 1.1 (draft) update or witness key may be one."
+                 did:webvh 1.1 or 2.0 (draft) update or witness key may be one."
             )
             .color256(208)
         );
@@ -283,7 +283,7 @@ pub(crate) fn prompt_create_key(id: &str) -> Result<(Secret, KeyCapability), DID
             style("-").color256(69),
             style(
                 "Post-quantum signing (FIPS 204). Not yet a did:webvh update or \
-                 witness key: 1.1 reserves mldsa87-jcs-2024 as pending."
+                 witness key: 1.1 and 2.0 reserve mldsa87-jcs-2024 as pending."
             )
             .color256(208)
         );
@@ -372,6 +372,8 @@ pub(crate) fn prompt_create_key(id: &str) -> Result<(Secret, KeyCapability), DID
 /// Prompt the user to set up witness nodes from scratch.
 ///
 /// Returns the witness configuration and a map of witness DID -> Secret.
+/// From did:webvh v1.1 the configuration names each witness by the hash of its
+/// key.
 pub(crate) fn prompt_witnesses(
     v1_1: bool,
 ) -> Result<(Witnesses, HashMap<String, Secret>), DIDWebVHError> {
@@ -422,10 +424,15 @@ pub(crate) fn prompt_witnesses(
 
     let (witnesses, secrets) = prompt_generate_witness_nodes(threshold, v1_1)?;
 
+    let witnesses = Witnesses::Value {
+        threshold,
+        witnesses,
+    };
     Ok((
-        Witnesses::Value {
-            threshold,
-            witnesses,
+        if v1_1 {
+            witnesses.to_hashed()
+        } else {
+            witnesses
         },
         secrets,
     ))
@@ -505,7 +512,7 @@ pub(crate) fn prompt_generate_witness_nodes(
 /// Prompt the user to generate pre-rotated authorization key hashes.
 ///
 /// Returns the hashes (for parameters) and the secrets (for storage).
-/// Under did:webvh v1.1 the list authorizes every later entry (there is no
+/// From did:webvh v1.1 the list authorizes every later entry (there is no
 /// `updateKeys`), so at least one key is required.
 pub(crate) fn prompt_next_key_hashes(
     v1_1: bool,
@@ -531,7 +538,7 @@ pub(crate) fn prompt_next_key_hashes(
         println!(
             "{}",
             style(
-                "did:webvh v1.1: these keys are the only ones that can sign the next \
+                "These keys are the only ones that can sign the next \
                  update. Generate at least one, and keep its private key safe."
             )
             .color256(214)
@@ -571,6 +578,37 @@ pub(crate) fn prompt_next_key_hashes(
     }
 
     Ok((hashes, secrets))
+}
+
+// ─────────────────────── Heartbeat ───────────────────────
+
+/// Ask for a did:webvh v2.0 `heartbeat`. Off by default: it can never be
+/// changed or removed, and missing it once ends the DID.
+pub(crate) fn prompt_heartbeat() -> Result<Option<String>, DIDWebVHError> {
+    let theme = ColorfulTheme::default();
+    println!(
+        "{}",
+        style(
+            "A heartbeat is the longest time that may pass before you publish the next \
+             log entry. If you miss it once, the DID is deactivated for good. It can \
+             never be changed or removed."
+        )
+        .color256(69)
+    );
+    if !Confirm::with_theme(&theme)
+        .with_prompt("Set a heartbeat?")
+        .default(false)
+        .interact()
+        .map_err(map_io)?
+    {
+        return Ok(None);
+    }
+    let heartbeat: String = Input::with_theme(&theme)
+        .with_prompt("Heartbeat (ISO 8601 duration, e.g. P30D or P1Y)")
+        .validate_with(|input: &String| crate::heartbeat::Heartbeat::parse(input).map(|_| ()))
+        .interact()
+        .map_err(map_io)?;
+    Ok(Some(heartbeat))
 }
 
 // ─────────────────────── Watchers ───────────────────────

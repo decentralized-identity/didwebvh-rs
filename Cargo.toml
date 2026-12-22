@@ -50,6 +50,11 @@ experimental-pqc = [
 # Reads and writes `did:webvh:1.1` logs. Without it, a log that declares
 # `did:webvh:1.1` is refused as unsupported. See README "did:webvh v1.1".
 experimental-v1_1 = ["experimental-pqc"]
+# did:webvh v2.0 (DRAFT: the v2.0-alpha text plus the open decentralized-identity
+# /didwebvh PRs #316, #318, #319, #320, #321 and #329). Reads and writes
+# `did:webvh:2.0` logs. Independent of `experimental-v1_1`: a log that also has
+# v1.1 entries needs both. See README "did:webvh v2.0".
+experimental-v2_0 = ["experimental-pqc"]
 
 [dependencies]
 # One generation only: `Signer` is re-exported and log entries carry

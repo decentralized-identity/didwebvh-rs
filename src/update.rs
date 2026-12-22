@@ -120,12 +120,13 @@ pub struct UpdateDIDConfig<A: Signer = Secret, W: Signer = Secret> {
     /// The signer for this update (must be an active authorization key or pre-rotation key).
     pub signing_key: A,
     /// Further signers, each adding a proof to the entry (did:webvh v1.1
-    /// proof sets, e.g. an Ed25519 key with an ML-DSA key). v1.0 entries
+    /// and v2.0 proof sets, e.g. an Ed25519 key with an ML-DSA key). v1.0 entries
     /// take a single signer, so this must be empty for them.
     pub additional_signing_keys: Vec<A>,
-    /// Upgrade the DID to this did:webvh version (e.g. [`Version::V1_1`],
-    /// feature `experimental-v1_1`). `None` = keep the current version.
-    /// Upgrading to v1.1 drops `updateKeys`; set
+    /// Upgrade the DID to this did:webvh version ([`Version::V1_1`] with
+    /// feature `experimental-v1_1`, [`Version::V2_0`] with
+    /// `experimental-v2_0`). `None` = keep the current version.
+    /// Upgrading from v1.0 drops `updateKeys`; set
     /// [`next_key_hashes`](Self::next_key_hashes) as well unless v1.0
     /// pre-rotation is active.
     pub method: Option<Version>,
@@ -141,6 +142,9 @@ pub struct UpdateDIDConfig<A: Signer = Secret, W: Signer = Secret> {
     pub watchers: Option<Vec<String>>,
     /// New TTL in seconds. `None` = keep current.
     pub ttl: Option<u32>,
+    /// Set the heartbeat, an ISO 8601 duration (did:webvh v2.0). It can be set
+    /// once and never changed. `None` = keep current.
+    pub heartbeat: Option<String>,
     /// Disable portability. Only applicable if currently portable. `None` = keep current.
     pub portable: Option<bool>,
     /// Deactivate the DID permanently. Creates a final log entry with empty update_keys.
@@ -173,6 +177,7 @@ pub struct UpdateDIDConfigBuilder<A: Signer = Secret, W: Signer = Secret> {
     witness: Option<Witnesses>,
     watchers: Option<Vec<String>>,
     ttl: Option<u32>,
+    heartbeat: Option<String>,
     portable: Option<bool>,
     deactivated: bool,
     migrate_to: Option<String>,
@@ -193,6 +198,7 @@ impl<A: Signer, W: Signer> UpdateDIDConfigBuilder<A, W> {
             witness: None,
             watchers: None,
             ttl: None,
+            heartbeat: None,
             portable: None,
             deactivated: false,
             migrate_to: None,
@@ -213,8 +219,8 @@ impl<A: Signer, W: Signer> UpdateDIDConfigBuilder<A, W> {
         self
     }
 
-    /// Add a further signer: the entry gets one proof per signer (did:webvh
-    /// v1.1 only).
+    /// Add a further signer: the entry gets one proof per signer (from
+    /// did:webvh v1.1).
     pub fn additional_signing_key(mut self, key: A) -> Self {
         self.additional_signing_keys.push(key);
         self
@@ -259,6 +265,14 @@ impl<A: Signer, W: Signer> UpdateDIDConfigBuilder<A, W> {
     /// Set a new TTL in seconds.
     pub fn ttl(mut self, ttl: u32) -> Self {
         self.ttl = Some(ttl);
+        self
+    }
+
+    /// Set the heartbeat (did:webvh v2.0): an ISO 8601 duration such as
+    /// `P30D`, within which every entry must be followed by the next one, or
+    /// the DID is deactivated. It can never be changed.
+    pub fn heartbeat(mut self, heartbeat: impl Into<String>) -> Self {
+        self.heartbeat = Some(heartbeat.into());
         self
     }
 
@@ -327,6 +341,7 @@ impl<A: Signer, W: Signer> UpdateDIDConfigBuilder<A, W> {
             witness: self.witness,
             watchers: self.watchers,
             ttl: self.ttl,
+            heartbeat: self.heartbeat,
             portable: self.portable,
             deactivated: self.deactivated,
             migrate_to: self.migrate_to,
@@ -481,7 +496,7 @@ fn apply_param_overrides<A: Signer, W: Signer>(
     config: &mut UpdateDIDConfig<A, W>,
 ) {
     // First, so that an explicit `update_keys` below still reaches (and is
-    // refused by) the v1.1 checks rather than being silently dropped.
+    // refused by) the later versions' checks rather than being silently dropped.
     if let Some(method) = config.method.take() {
         params.method = Some(method);
         if method.is_v1_1_or_later() {
@@ -503,6 +518,9 @@ fn apply_param_overrides<A: Signer, W: Signer>(
     }
     if let Some(ttl) = config.ttl.take() {
         params.ttl = Some(ttl);
+    }
+    if let Some(heartbeat) = config.heartbeat.take() {
+        params.heartbeat = Some(Arc::new(heartbeat));
     }
     if let Some(portable) = config.portable.take() {
         params.portable = Some(portable);
@@ -595,8 +613,8 @@ async fn do_deactivate<A: Signer, W: Signer>(
         .last()
         .ok_or_else(|| DIDWebVHError::LogEntryError("No log entries exist".to_string()))?;
 
-    // did:webvh v1.1: one entry, `nextKeyHashes: []` so that no key can sign
-    // a later one (v1.1 has no updateKeys and no pre-rotation mode).
+    // From did:webvh v1.1: one entry, `nextKeyHashes: []` so that no key can sign
+    // a later one (there are no updateKeys and no pre-rotation mode).
     let v1_1 = config
         .method
         .or(last_entry.validated_parameters.method)

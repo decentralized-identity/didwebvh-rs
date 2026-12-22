@@ -1,5 +1,6 @@
-use crate::{DIDWebVHError, host_policy::HostPolicy};
+use crate::{DIDWebVHError, Version, host_policy::HostPolicy, v2_did};
 use std::fmt::{Display, Formatter};
+use std::net::IpAddr;
 use std::time::SystemTime;
 use url::Url;
 
@@ -28,7 +29,8 @@ pub struct WebVHURL {
     /// Self Certifying IDentifier (SCID)
     pub scid: String,
 
-    /// Domain name for this DID
+    /// Domain name for this DID, or its IP address as in a URL: `203.0.113.10`
+    /// or `[2001:db8::1]`
     pub domain: String,
 
     /// Custom port if specified
@@ -61,8 +63,43 @@ pub struct WebVHURL {
     pub query_version_number: Option<u32>,
 }
 
+/// Are IP addresses in place of a domain name supported? did:webvh v2.0
+/// (draft) introduced them.
+const IP_HOSTS: bool = cfg!(feature = "experimental-v2_0");
+
+/// Checks the `id` of an entry's DID document against the DID syntax of
+/// `version`, the version the entry is processed under.
+///
+/// Under v2.0 that is the whole v2.0 syntax. An entry of an earlier version
+/// may not have an IP address: "every entry whose `state.id` contains an IP
+/// address MUST have a `method` of v2.0 or later active". Nothing else is
+/// checked for those here, as before.
+pub(crate) fn check_state_id(
+    version: Version,
+    state: &serde_json::Value,
+) -> Result<(), DIDWebVHError> {
+    let id = state.get("id").and_then(serde_json::Value::as_str);
+    if version.as_f32() >= 2.0 {
+        crate::log_entry::spec_2_0::check_state_shape(state)
+            .map_err(|e| DIDWebVHError::ValidationError(e.to_string()))?;
+        return v2_did::check_did(id.unwrap_or_default());
+    }
+    if IP_HOSTS && id.is_some_and(v2_did::has_ip_host) {
+        return Err(DIDWebVHError::InvalidMethodIdentifier(format!(
+            "a DID with an IP address needs did:webvh:2.0; this entry is {version}"
+        )));
+    }
+    Ok(())
+}
+
 impl WebVHURL {
     /// Parses a WebVH URL and returns a WebVHURL struct
+    ///
+    /// The DID may be in the form of any supported version: a v1.0 domain
+    /// name with non-ASCII characters, or (with `experimental-v2_0`) a v2.0
+    /// IP address, whose IPv6 form is
+    /// `did:webvh:<SCID>:%5B2001%3Adb8%3A%3A1%5D%3A3000`. Which form each log
+    /// entry may have is checked when the log is validated.
     pub fn parse_did_url(url: &str) -> Result<WebVHURL, DIDWebVHError> {
         // may already have the did prefix stripped
         let url = if let Some(prefix) = url.strip_prefix("did:webvh:") {
@@ -106,22 +143,31 @@ impl WebVHURL {
         // Percent-encoding is case-insensitive (RFC 3986 §2.1). Matching only the
         // uppercase form would leave `example.com%3a8080` glued together as the
         // "domain" and the port would be silently dropped.
-        let (domain, port) = match parts[1]
-            .split_once("%3A")
-            .or_else(|| parts[1].split_once("%3a"))
-        {
-            Some((domain, port)) => {
-                let port = match port.parse::<u16>() {
-                    Ok(port) => port,
-                    Err(err) => {
-                        return Err(DIDWebVHError::InvalidMethodIdentifier(format!(
-                            "Invalid URL: Port ({port}) must be a number: {err}",
-                        )));
-                    }
-                };
-                (domain.to_string(), Some(port))
+        let ip = if IP_HOSTS {
+            v2_did::parse_ip_component(parts[1])?
+        } else {
+            None
+        };
+        let (domain, port) = if let Some((ip, port)) = ip {
+            (Self::ip_domain(ip), port)
+        } else {
+            match parts[1]
+                .split_once("%3A")
+                .or_else(|| parts[1].split_once("%3a"))
+            {
+                Some((domain, port)) => {
+                    let port = match port.parse::<u16>() {
+                        Ok(port) => port,
+                        Err(err) => {
+                            return Err(DIDWebVHError::InvalidMethodIdentifier(format!(
+                                "Invalid URL: Port ({port}) must be a number: {err}",
+                            )));
+                        }
+                    };
+                    (domain.to_string(), Some(port))
+                }
+                None => (parts[1].to_string(), None),
             }
-            None => (parts[1].to_string(), None),
         };
 
         Self::reject_ip_address(&domain)?;
@@ -198,7 +244,16 @@ impl WebVHURL {
         let (query_version_id, query_version_time, query_version_number) =
             Self::parse_query(url.query())?;
 
-        let Some(domain) = url.domain() else {
+        let ip = match url.host() {
+            Some(url::Host::Ipv4(ip)) if IP_HOSTS => Some(IpAddr::V4(ip)),
+            Some(url::Host::Ipv6(ip)) if IP_HOSTS => Some(IpAddr::V6(ip)),
+            _ => None,
+        };
+        let domain = if let Some(ip) = ip {
+            Self::ip_domain(ip)
+        } else if let Some(domain) = url.domain() {
+            domain.to_string()
+        } else {
             // url::Url::domain() returns None for IP addresses — provide a specific error
             if let Some(host) = url.host_str() {
                 return Err(DIDWebVHError::InvalidMethodIdentifier(format!(
@@ -212,7 +267,7 @@ impl WebVHURL {
         let port = url.port();
 
         // Defense-in-depth: reject IP addresses even if they somehow pass domain()
-        Self::reject_ip_address(domain)?;
+        Self::reject_ip_address(&domain)?;
 
         let (type_, path, file_name) = if url.path() == "/" {
             (
@@ -247,7 +302,7 @@ impl WebVHURL {
             type_,
             did_url: url.to_string(),
             scid: "{SCID}".to_string(),
-            domain: domain.to_string(),
+            domain,
             port,
             path,
             fragment: fragment.map(|s| s.to_string()),
@@ -259,7 +314,41 @@ impl WebVHURL {
         })
     }
 
+    /// `ip` as [`Self::domain`] holds it: the text of a URL host.
+    fn ip_domain(ip: IpAddr) -> String {
+        match ip {
+            IpAddr::V4(ip) => ip.to_string(),
+            IpAddr::V6(ip) => format!("[{}]", v2_did::rfc5952(ip)),
+        }
+    }
+
+    /// The IP address in place of this DID's domain name, if it has one.
+    fn ip_host(&self) -> Option<IpAddr> {
+        let host = self
+            .domain
+            .strip_prefix('[')
+            .and_then(|d| d.strip_suffix(']'))
+            .unwrap_or(&self.domain);
+        host.parse().ok()
+    }
+
+    /// Does this DID have an IP address in place of a domain name?
+    pub fn has_ip_host(&self) -> bool {
+        self.ip_host().is_some()
+    }
+
+    /// The host as a DID writes it: `[`, `]` and `:` are percent-encoded.
+    fn did_host(&self) -> String {
+        self.domain
+            .replace('[', "%5B")
+            .replace(']', "%5D")
+            .replace(':', "%3A")
+    }
+
     /// Re-check the host *after* `Url::parse` has normalised it.
+    ///
+    /// Nothing is refused in a build that supports IP address DIDs; there the
+    /// [`HostPolicy`] decides which addresses may be contacted.
     ///
     /// Defense in depth: `reject_ip_address()` already rejects IP literals at
     /// parse time, but a `WebVHURL` can also be constructed field-by-field, and
@@ -269,6 +358,7 @@ impl WebVHURL {
     /// actually connect to.
     fn reject_ip_host(url: &Url) -> Result<(), DIDWebVHError> {
         match url.host() {
+            Some(url::Host::Ipv4(_) | url::Host::Ipv6(_)) if IP_HOSTS => Ok(()),
             Some(url::Host::Ipv4(ip)) => Err(DIDWebVHError::InvalidMethodIdentifier(format!(
                 "Invalid URL: IP addresses are not allowed, use a domain name instead: {ip}",
             ))),
@@ -282,8 +372,9 @@ impl WebVHURL {
         }
     }
 
-    /// Rejects IP addresses (both IPv4 and IPv6) as the domain component.
-    /// The did:webvh spec requires domain names, not IP addresses.
+    /// Rejects IP addresses (both IPv4 and IPv6) as the domain component,
+    /// unless this build supports them (did:webvh v2.0) and the address is in
+    /// the one form v2.0 allows. Earlier versions require domain names.
     ///
     /// The host is run through `url::Host::parse` rather than `IpAddr::from_str`
     /// so that the rule is applied to whatever the HTTP client will ultimately
@@ -296,6 +387,8 @@ impl WebVHURL {
     fn reject_ip_address(domain: &str) -> Result<(), DIDWebVHError> {
         match url::Host::parse(domain) {
             Ok(url::Host::Domain(_)) => Ok(()),
+            Ok(url::Host::Ipv4(ip)) if IP_HOSTS && Self::ip_domain(ip.into()) == domain => Ok(()),
+            Ok(url::Host::Ipv6(ip)) if IP_HOSTS && Self::ip_domain(ip.into()) == domain => Ok(()),
             Ok(url::Host::Ipv4(ip)) => Err(DIDWebVHError::InvalidMethodIdentifier(format!(
                 "Invalid URL: IP addresses are not allowed, use a domain name instead: {ip}",
             ))),
@@ -398,7 +491,9 @@ impl WebVHURL {
         Self::reject_ip_address(&self.domain)?;
         let host = match url::Host::parse(&self.domain) {
             Ok(url::Host::Domain(host)) => host,
-            _ => {
+            // Checked above: only with IP address support.
+            Ok(url::Host::Ipv4(_) | url::Host::Ipv6(_)) => self.domain.clone(),
+            Err(_) => {
                 return Err(DIDWebVHError::InvalidMethodIdentifier(format!(
                     "Invalid URL: host ({}) is not a valid domain name",
                     self.domain
@@ -501,13 +596,21 @@ impl WebVHURL {
 }
 
 impl WebVHURL {
+    /// The DID exactly as given to [`Self::parse_did_url`], without its query
+    /// and fragment, and with the case of percent-encoding normalized: what
+    /// did:webvh v2.0 compares with the `id` of a DID document.
+    pub(crate) fn to_exact_did(&self) -> String {
+        let did = self.did_url.split(['?', '#']).next().unwrap_or_default();
+        v2_did::uppercase_percent_encoding(&format!("did:webvh:{did}"))
+    }
+
     /// Returns the base DID string (without query parameters or fragment).
     /// This is the format expected as the top-level `id` in a DID Document.
     pub fn to_did_base(&self) -> String {
         let mut url_string = String::from("did:webvh:");
         url_string.push_str(&self.scid);
         url_string.push(':');
-        url_string.push_str(&self.domain);
+        url_string.push_str(&self.did_host());
         if let Some(port) = self.port {
             url_string.push_str(&format!("%3A{port}"));
         }
@@ -525,7 +628,7 @@ impl Display for WebVHURL {
         url_string.push_str("did:webvh:");
         url_string.push_str(&self.scid);
         url_string.push(':');
-        url_string.push_str(&self.domain);
+        url_string.push_str(&self.did_host());
         if let Some(port) = self.port {
             url_string.push_str(&format!("%3A{port}",));
         }
@@ -552,7 +655,8 @@ mod tests {
 
     use crate::{
         DIDWebVHError,
-        url::{URLType, WebVHURL},
+        host_policy::HostPolicy,
+        url::{IP_HOSTS, URLType, WebVHURL},
     };
 
     #[test]
@@ -576,7 +680,12 @@ mod tests {
         // Regression: when a fragment was present but no query, the query-split
         // fallback restored the original (fragment-bearing) string as the prefix,
         // so the domain became `127.0.0.1#x` and dodged reject_ip_address().
-        assert!(WebVHURL::parse_did_url("did:webvh:scid:127.0.0.1#x").is_err());
+        if IP_HOSTS {
+            let parsed = WebVHURL::parse_did_url("did:webvh:scid:127.0.0.1#x").unwrap();
+            assert_eq!(parsed.domain, "127.0.0.1");
+        } else {
+            assert!(WebVHURL::parse_did_url("did:webvh:scid:127.0.0.1#x").is_err());
+        }
 
         let parsed = WebVHURL::parse_did_url("did:webvh:scid:example.com:dir#frag").unwrap();
         assert_eq!(parsed.domain, "example.com");
@@ -623,6 +732,7 @@ mod tests {
         Ok(())
     }
 
+    #[cfg(not(feature = "experimental-v2_0"))]
     #[test]
     fn url_rejects_ipv4_with_lowercase_pct_port() {
         // Previously slipped past reject_ip_address() because the unparsed
@@ -667,7 +777,9 @@ mod tests {
         ] {
             let err = WebVHURL::parse_did_url(did).expect_err("must be rejected at parse time");
             assert!(
-                err.to_string().contains("IP addresses are not allowed"),
+                ["IP addresses are not allowed", "dotted decimal"]
+                    .iter()
+                    .any(|m| err.to_string().contains(m)),
                 "{did} -> {err}"
             );
         }
@@ -969,6 +1081,7 @@ mod tests {
 
     // --- IP address rejection tests for parse_did_url ---
 
+    #[cfg(not(feature = "experimental-v2_0"))]
     #[test]
     fn parse_did_url_rejects_ipv4() {
         let result = WebVHURL::parse_did_url("did:webvh:scid:192.168.1.1");
@@ -976,6 +1089,7 @@ mod tests {
         assert!(err.to_string().contains("IP addresses are not allowed"));
     }
 
+    #[cfg(not(feature = "experimental-v2_0"))]
     #[test]
     fn parse_did_url_rejects_ipv4_loopback() {
         let result = WebVHURL::parse_did_url("did:webvh:scid:127.0.0.1");
@@ -983,6 +1097,7 @@ mod tests {
         assert!(err.to_string().contains("IP addresses are not allowed"));
     }
 
+    #[cfg(not(feature = "experimental-v2_0"))]
     #[test]
     fn parse_did_url_rejects_ipv4_with_port() {
         let result = WebVHURL::parse_did_url("did:webvh:scid:192.168.1.1%3A8080");
@@ -1002,6 +1117,7 @@ mod tests {
 
     // --- IP address rejection tests for parse_url ---
 
+    #[cfg(not(feature = "experimental-v2_0"))]
     #[test]
     fn parse_url_rejects_ipv4() {
         let url = Url::parse("https://192.168.1.1/").unwrap();
@@ -1010,6 +1126,7 @@ mod tests {
         assert!(err.to_string().contains("IP addresses are not allowed"));
     }
 
+    #[cfg(not(feature = "experimental-v2_0"))]
     #[test]
     fn parse_url_rejects_ipv6() {
         let url = Url::parse("https://[::1]/").unwrap();
@@ -1032,5 +1149,103 @@ mod tests {
         let result = WebVHURL::parse_url(&url)?;
         assert_eq!(result.domain, "example.com");
         Ok(())
+    }
+
+    /// did:webvh v2.0 IP address DIDs: the fetch URLs of the draft's examples.
+    #[cfg(feature = "experimental-v2_0")]
+    #[test]
+    fn ip_address_dids() {
+        for (did, url) in [
+            (
+                "did:webvh:scid:203.0.113.10",
+                "https://203.0.113.10/.well-known/did.jsonl",
+            ),
+            (
+                "did:webvh:scid:203.0.113.10%3A8443:dids:issuer",
+                "https://203.0.113.10:8443/dids/issuer/did.jsonl",
+            ),
+            (
+                "did:webvh:scid:%5B2001%3Adb8%3A%3A1%5D",
+                "https://[2001:db8::1]/.well-known/did.jsonl",
+            ),
+            (
+                "did:webvh:scid:%5B2001%3Adb8%3A%3A1%5D%3A3000:dids:issuer",
+                "https://[2001:db8::1]:3000/dids/issuer/did.jsonl",
+            ),
+        ] {
+            let parsed = WebVHURL::parse_did_url(did).unwrap();
+            assert!(parsed.has_ip_host());
+            assert_eq!(parsed.to_did_base(), did);
+            assert_eq!(parsed.to_string(), did);
+            assert_eq!(parsed.to_exact_did(), did);
+            assert_eq!(parsed.get_http_url(None).unwrap().as_str(), url);
+            let fetch = parsed.get_fetch_url("did.jsonl", HostPolicy::AllowPrivate);
+            assert_eq!(fetch.unwrap().as_str(), url);
+            // Documentation addresses are not public.
+            assert!(matches!(
+                parsed.get_fetch_url("did.jsonl", HostPolicy::PublicOnly),
+                Err(DIDWebVHError::BlockedHost(_))
+            ));
+            // From the URL, as creation does.
+            let from_url = WebVHURL::parse_url(&Url::parse(url).unwrap()).unwrap();
+            assert_eq!(
+                from_url.to_did_base(),
+                did.replace("scid", "{SCID}"),
+                "{url}"
+            );
+        }
+        for did in [
+            "did:webvh:scid:1.1.1.1",
+            "did:webvh:scid:%5B2606%3A4700%3A%3A1111%5D",
+        ] {
+            WebVHURL::parse_did_url(did)
+                .unwrap()
+                .get_fetch_url("did.jsonl", HostPolicy::PublicOnly)
+                .expect("a public address may be contacted");
+        }
+    }
+
+    /// Loopback, private, link-local, multicast and the IPv4 addresses
+    /// embedded in IPv6 ones are refused before any request.
+    #[cfg(feature = "experimental-v2_0")]
+    #[test]
+    fn non_public_ip_address_dids_are_blocked() {
+        for host in [
+            "127.0.0.1",
+            "10.0.0.1",
+            "169.254.169.254",
+            "224.0.0.1",
+            "0.0.0.0",
+            "%5B%3A%3A1%5D",
+            "%5Bfe80%3A%3A1%5D",
+            "%5Bfd00%3Aec2%3A%3A254%5D",
+            "%5Bff02%3A%3A1%5D",
+            "%5B%3A%3Affff%3A7f00%3A1%5D",
+            "%5B64%3Aff9b%3A%3Aa9fe%3Aa9fe%5D",
+            "%5B2002%3A7f00%3A1%3A%3A%5D",
+        ] {
+            let parsed = WebVHURL::parse_did_url(&format!("did:webvh:scid:{host}")).unwrap();
+            assert!(
+                matches!(
+                    parsed.get_fetch_url("did.jsonl", HostPolicy::PublicOnly),
+                    Err(DIDWebVHError::BlockedHost(_))
+                ),
+                "{host}"
+            );
+        }
+    }
+
+    /// A `WebVHURL` built field by field gets the same checks.
+    #[test]
+    fn a_hand_built_ip_domain_is_checked() {
+        let mut url = WebVHURL::parse_did_url("did:webvh:scid:example.com").unwrap();
+        for domain in ["2130706433", "0x7f.1", "[::ffff:127.0.0.1]", "127.0.0.1"] {
+            url.domain = domain.to_string();
+            assert!(
+                url.get_fetch_url("did.jsonl", HostPolicy::PublicOnly)
+                    .is_err(),
+                "{domain}"
+            );
+        }
     }
 }
